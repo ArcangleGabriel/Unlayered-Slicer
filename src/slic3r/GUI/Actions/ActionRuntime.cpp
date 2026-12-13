@@ -33,6 +33,9 @@ using json = nlohmann::json;
 
 static const char* const INVOKE_METHOD = "slicer.invokeAction";
 
+// A lambda's default argument cannot name json::object() through the alias on MSVC 2019 (C2653/C3861).
+static json empty_object() { return json::object(); }
+
 // ---------------------------------------------------------------------------------------------
 // BridgeHost / Deferred
 // ---------------------------------------------------------------------------------------------
@@ -466,7 +469,7 @@ std::shared_ptr<InvokeContext> prepare(BridgeHost& host, const ActionEntry& entr
                                        const json& request)
 {
     const ActionDescriptor& d     = entry.descriptor;
-    auto                    reply = [&](int code, const std::string& message, json data = json::object()) {
+    auto                    reply = [&](int code, const std::string& message, json data = empty_object()) {
         host.respond(request_id, method, code, message, error_data_with(std::move(data), d.id));
     };
 
@@ -687,7 +690,7 @@ void finish_sync(BridgeHost& host, const std::shared_ptr<InvokeContext>& ctx, co
 
 void invoke(BridgeHost& host, const std::string& request_id, const json& request)
 {
-    auto reply = [&](int code, const std::string& message, json data = json::object()) {
+    auto reply = [&](int code, const std::string& message, json data = empty_object()) {
         host.respond(request_id, INVOKE_METHOD, code, message, data);
     };
     if (!host.allows_gate(Gate::Settings)) {
