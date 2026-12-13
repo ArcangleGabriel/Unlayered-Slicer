@@ -202,10 +202,15 @@ double slope_deg(const Vec3d &n, const Vec3d &up = Vec3d::UnitZ())
     return std::acos(std::clamp(n.dot(up) / len, -1., 1.)) * 180. / M_PI;
 }
 
-ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const Cell &)> &pred)
+ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const Cell &)> &pred,
+                                int wi0 = 0, int wj0 = 0, int wi1 = -1, int wj1 = -1)
 {
     // Row runs as rectangles, then one union. Rectangles are grown by a micron so neighbours merge.
-    // A column is in when any of its nodes is.
+    // A column is in when any of its nodes is. [wi0, wi1] x [wj0, wj1]: only these columns are looked at.
+    if (wi1 < 0) wi1 = grid.nx - 1;
+    if (wj1 < 0) wj1 = grid.ny - 1;
+    wi0 = std::max(0, wi0); wj0 = std::max(0, wj0);
+    wi1 = std::min(grid.nx - 1, wi1); wj1 = std::min(grid.ny - 1, wj1);
     Polygons rects;
     const coord_t half = coord_t(scale_(grid.g * 0.5)) + 1000;
     auto col_in = [&](int i, int j) {
@@ -213,12 +218,12 @@ ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const 
             if (pred(grid.cells[u])) return true;
         return false;
     };
-    for (int j = 0; j < grid.ny; ++ j) {
-        int i = 0;
-        while (i < grid.nx) {
+    for (int j = wj0; j <= wj1; ++ j) {
+        int i = wi0;
+        while (i <= wi1) {
             if (! col_in(i, j)) { ++ i; continue; }
             int k = i;
-            while (k + 1 < grid.nx && col_in(k + 1, j)) ++ k;
+            while (k + 1 <= wi1 && col_in(k + 1, j)) ++ k;
             const coord_t xa = coord_t(scale_(grid.cx(i))) - half, xb = coord_t(scale_(grid.cx(k))) + half;
             const coord_t ya = coord_t(scale_(grid.cy(j))) - half, yb = coord_t(scale_(grid.cy(j))) + half;
             rects.emplace_back(Points{ Point(xa, ya), Point(xb, ya), Point(xb, yb), Point(xa, yb) });
@@ -239,8 +244,14 @@ ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const 
 //  * two tops that share an edge get the same seam (the blur is linear: their two fields add up to the union's).
 // [wi0, wi1] x [wj0, wj1]: only the columns of this window are looked at (all columns by default); the caller makes sure
 // none outside it is in, plus one column of margin for the blur.
+// With `val`: the region where val <= val_iso among the columns `pred` takes in, outlined along the iso-line of val
+// itself, averaged over those columns by a 5x5 binomial kernel (normalised convolution). For a stepped field such as
+// a top's ramp of curved layers (kmin), whose cell-by-cell boundary is noisy (the clearance limit stepping between
+// cells): the outline of the mask "kmin <= k" zigzagged ~0.3 mm with a period of 3 columns even after the 3x3 blur,
+// the field's own contour does not. Columns pred leaves out do not count; the caller clips the result to them.
 ExPolygons cells_to_expolygons_smooth(const Grid &grid, const std::function<bool(const Cell &)> &pred,
-                                      int wi0 = 0, int wj0 = 0, int wi1 = -1, int wj1 = -1)
+                                      int wi0 = 0, int wj0 = 0, int wi1 = -1, int wj1 = -1,
+                                      const std::function<float(const Cell &)> *val = nullptr, float val_iso = 0.f)
 {
     if (wi1 < 0) wi1 = grid.nx - 1;
     if (wj1 < 0) wj1 = grid.ny - 1;
@@ -254,19 +265,60 @@ ExPolygons cells_to_expolygons_smooth(const Grid &grid, const std::function<bool
     std::vector<float> m(size_t(W) * H, 0.f), t(size_t(W) * H, 0.f), f(size_t(W) * H, 0.f);
     auto id = [W](int a, int b) { return size_t(b) * W + a; }; // a = i - wi0 + 1, b = j - wj0 + 1
     bool any = false;
+    std::vector<float> vv; // the field's value per column (val mode)
+    if (val != nullptr) vv.assign(size_t(W) * H, 0.f);
     for (int j = 0; j < ny; ++ j)
         for (int i = 0; i < nx; ++ i)
             for (int u = grid.first(wi0 + i, wj0 + j); u < grid.last(wi0 + i, wj0 + j); ++ u)
-                if (pred(grid.cells[u])) { m[id(i + 1, j + 1)] = 1.f; any = true; break; }
+                if (pred(grid.cells[u])) {
+                    m[id(i + 1, j + 1)] = 1.f;
+                    if (val != nullptr) vv[id(i + 1, j + 1)] = (*val)(grid.cells[u]);
+                    any = true;
+                    break;
+                }
     if (! any)
         return {};
-    // Separable [1 2 1] / 4 blur (the border stays zero).
-    for (int b = 1; b < H - 1; ++ b)
-        for (int a = 1; a < W - 1; ++ a)
-            t[id(a, b)] = 0.25f * m[id(a - 1, b)] + 0.5f * m[id(a, b)] + 0.25f * m[id(a + 1, b)];
-    for (int b = 1; b < H - 1; ++ b)
-        for (int a = 1; a < W - 1; ++ a)
-            f[id(a, b)] = 0.25f * t[id(a, b - 1)] + 0.5f * t[id(a, b)] + 0.25f * t[id(a, b + 1)];
+    if (val == nullptr) {
+        // Separable [1 2 1] / 4 blur (the border stays zero).
+        for (int b = 1; b < H - 1; ++ b)
+            for (int a = 1; a < W - 1; ++ a)
+                t[id(a, b)] = 0.25f * m[id(a - 1, b)] + 0.5f * m[id(a, b)] + 0.25f * m[id(a + 1, b)];
+        for (int b = 1; b < H - 1; ++ b)
+            for (int a = 1; a < W - 1; ++ a)
+                f[id(a, b)] = 0.25f * t[id(a, b - 1)] + 0.5f * t[id(a, b)] + 0.25f * t[id(a, b + 1)];
+    } else {
+        // Normalised 5x5 binomial average of the field over the columns in; f = 0.5 + (iso - average), so the 0.5
+        // iso-line below is the field's own iso-line, linearly interpolated. Columns with none in reach are out.
+        static const float kw[5] = { 1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16 };
+        std::vector<float> sw(size_t(W) * H, 0.f), sv(size_t(W) * H, 0.f), tw(size_t(W) * H, 0.f), tv(size_t(W) * H, 0.f);
+        for (int b = 1; b < H - 1; ++ b)
+            for (int a = 1; a < W - 1; ++ a)
+                for (int d = -2; d <= 2; ++ d) {
+                    const int aa = a + d;
+                    if (aa < 1 || aa > W - 2 || m[id(aa, b)] == 0.f) continue;
+                    tw[id(a, b)] += kw[d + 2];
+                    tv[id(a, b)] += kw[d + 2] * vv[id(aa, b)];
+                }
+        for (int b = 1; b < H - 1; ++ b)
+            for (int a = 1; a < W - 1; ++ a)
+                for (int d = -2; d <= 2; ++ d) {
+                    const int bb = b + d;
+                    if (bb < 1 || bb > H - 2) continue;
+                    sw[id(a, b)] += kw[d + 2] * tw[id(a, bb)];
+                    sv[id(a, b)] += kw[d + 2] * tv[id(a, bb)];
+                }
+        bool any_in = false;
+        for (int b = 0; b < H; ++ b)
+            for (int a = 0; a < W; ++ a) {
+                const size_t q = id(a, b);
+                f[q] = sw[q] > 1e-4f ? 0.5f + (val_iso - sv[q] / sw[q]) : -1.f;
+                // The mask for what the smoothing must not lose: the columns in whose own value is under the iso.
+                m[q] = (m[q] != 0.f && vv[q] <= val_iso) ? 1.f : 0.f;
+                any_in |= m[q] != 0.f;
+            }
+        if (! any_in)
+            return {};
+    }
 
     constexpr float iso = 0.5f;
     auto in = [&](int a, int b) { return f[id(a, b)] >= iso; };
@@ -326,7 +378,31 @@ ExPolygons cells_to_expolygons_smooth(const Grid &grid, const std::function<bool
         }
     }
     // Pieces share their edges exactly; a micron's closing also fuses any rounding hairline.
-    return closing_ex(polys, 1000.f);
+    ExPolygons out = closing_ex(polys, 1000.f);
+    // The 0.5 iso-line of the blurred mask drops what is under about two columns wide: a strip one column wide peaks
+    // at 0.5, a small cluster under it. A thin rim's top is such a strip (Benchy's bow rim, cut into height bands, came
+    // out as a row of crumbs). What the blur lost is put back from the square raster: the raster beyond the smooth
+    // outline grown by 0.3 g, opened so the stairs' own corners (under 0.2 g out from the smooth edge) do not count.
+    {
+        Polygons rects;
+        const coord_t half = coord_t(scale_(grid.g * 0.5)) + 1000;
+        for (int b = 1; b < H - 1; ++ b) {
+            int a = 1;
+            while (a < W - 1) {
+                if (m[id(a, b)] == 0.f) { ++ a; continue; }
+                int e = a;
+                while (e + 1 < W - 1 && m[id(e + 1, b)] != 0.f) ++ e;
+                const Point pa = node(a, b), pe = node(e, b);
+                rects.emplace_back(Points{ Point(pa.x() - half, pa.y() - half), Point(pe.x() + half, pa.y() - half),
+                                           Point(pe.x() + half, pa.y() + half), Point(pa.x() - half, pa.y() + half) });
+                a = e + 1;
+            }
+        }
+        const ExPolygons lost = opening_ex(diff_ex(union_ex(rects), offset_ex(out, float(scale_(0.3 * grid.g)))), float(scale_(0.15 * grid.g)));
+        if (! lost.empty())
+            out = union_ex(out, intersection_ex(offset_ex(lost, float(scale_(0.3 * grid.g))), union_ex(rects)));
+    }
+    return out;
 }
 
 // Grows `tiles` out to the outline where it is within `reach` of it, so the cell raster does not
@@ -904,9 +980,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     //
     // "Everything printed stays under the head" is max_q [top(q) - env_tan * max(0, |pq| - tip_r)] <= tip(p)
     // + allow: a grey-scale dilation of the printed-height field by a flat disk (the tip face) and then a
-    // cone. Both are O(N): a small max filter and a two-pass chamfer cone. The (1, sqrt 2) chamfer
-    // distance overestimates Euclidean distance by at most 8.24 %, so the cone slope is divided by
-    // that to stay conservative. Up to h/2 (+0.05) of contact is accepted: the first curved layer over
+    // cone. Both are O(N): a small max filter and a two-pass chamfer cone. The (1, sqrt 2, sqrt 5) chamfer
+    // distance overestimates Euclidean distance by at most 2.75 %, so the cone slope is divided by
+    // that to stay conservative. (UNLAYERED_MOD: was the 3x3 (1, sqrt 2) one, 8.24 %, whose octagonal level sets
+    // showed as octagonal ramps around round obstacles.) Up to h/2 (+0.05) of contact is accepted: the first curved layer over
     // a column sits as little as h/2 above its planar top by design, and a stair corner stands up to
     // h/2 above S. Without it a ramp could never step by one layer inside the tip face.
     //
@@ -938,12 +1015,14 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // h/2 above S, plus the rise of the surface across one cell (0.12 mm at 25 deg). With only h/2
         // the top layer next to any planar cell fails, and the exclusion cascades downhill.
         const double  allow_top = P.h + 0.05;
-        const double  tan_eff  = P.env_tan / 1.0824;
-        const float   step1    = float(tan_eff * G.g), step2 = float(tan_eff * G.g * std::sqrt(2.));
+        // 5x5 chamfer (steps 1, sqrt 2, sqrt 5): at most 1 / cos(13.28 deg) = 2.75 % over Euclidean (3x3: 8.24 %).
+        const double  kChamfer = 1.0275;
+        const double  tan_eff  = P.env_tan / kChamfer;
+        const float   step1    = float(tan_eff * G.g), step2 = float(tan_eff * G.g * std::sqrt(2.)), step5 = float(tan_eff * G.g * std::sqrt(5.));
         // per neighbour (da, db) = the column the value comes from, i.e. the direction from here toward it
         auto step_to = [&](int da, int db) {
-            return P.tilt > 0. ? float(P.tan_dir(P.env_deg, da, db) / 1.0824 * G.g * std::hypot(double(da), double(db)))
-                               : (da != 0 && db != 0 ? step2 : step1);
+            return P.tilt > 0. ? float(P.tan_dir(P.env_deg, da, db) / kChamfer * G.g * std::hypot(double(da), double(db)))
+                               : (da != 0 && db != 0 ? (std::abs(da) + std::abs(db) == 3 ? step5 : step2) : step1);
         };
         const int     flat_r   = int(std::floor(P.tip_r / G.g + 1e-9));
         const size_t  N        = size_t(G.ncols());
@@ -1076,6 +1155,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     auto at = [&](int a, int b) -> float & { return dil[size_t(b) * G.nx + a]; };
                     for (int b = bx.b0; b <= bx.b1; ++ b)
                         std::copy(flat.begin() + size_t(b) * G.nx + bx.a0, flat.begin() + size_t(b) * G.nx + bx.a1 + 1, dil.begin() + size_t(b) * G.nx + bx.a0);
+                    // UNLAYERED_MOD: 5x5 chamfer (knight steps too): the 3x3 one's octagonal level sets made the ramps
+                    // around a round obstacle (Benchy's chimney) octagons; these are 16-gons, 2.7 % over Euclidean.
                     for (int b = bx.b0; b <= bx.b1; ++ b)
                         for (int a = bx.a0; a <= bx.a1; ++ a) {
                             float &v = at(a, b);
@@ -1083,6 +1164,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                             if (b > bx.b0)                   v = std::max(v, at(a, b - 1) - step_to(0, -1));
                             if (a > bx.a0 && b > bx.b0)      v = std::max(v, at(a - 1, b - 1) - step_to(-1, -1));
                             if (a < bx.a1 && b > bx.b0)      v = std::max(v, at(a + 1, b - 1) - step_to(1, -1));
+                            if (a > bx.a0 + 1 && b > bx.b0)  v = std::max(v, at(a - 2, b - 1) - step_to(-2, -1));
+                            if (a < bx.a1 - 1 && b > bx.b0)  v = std::max(v, at(a + 2, b - 1) - step_to(2, -1));
+                            if (a > bx.a0 && b > bx.b0 + 1)  v = std::max(v, at(a - 1, b - 2) - step_to(-1, -2));
+                            if (a < bx.a1 && b > bx.b0 + 1)  v = std::max(v, at(a + 1, b - 2) - step_to(1, -2));
                         }
                     for (int b = bx.b1; b >= bx.b0; -- b)
                         for (int a = bx.a1; a >= bx.a0; -- a) {
@@ -1091,6 +1176,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                             if (b < bx.b1)                   v = std::max(v, at(a, b + 1) - step_to(0, 1));
                             if (a < bx.a1 && b < bx.b1)      v = std::max(v, at(a + 1, b + 1) - step_to(1, 1));
                             if (a > bx.a0 && b < bx.b1)      v = std::max(v, at(a - 1, b + 1) - step_to(-1, 1));
+                            if (a < bx.a1 - 1 && b < bx.b1)  v = std::max(v, at(a + 2, b + 1) - step_to(2, 1));
+                            if (a > bx.a0 + 1 && b < bx.b1)  v = std::max(v, at(a - 2, b + 1) - step_to(-2, 1));
+                            if (a < bx.a1 && b < bx.b1 - 1)  v = std::max(v, at(a + 1, b + 2) - step_to(1, 2));
+                            if (a > bx.a0 && b < bx.b1 - 1)  v = std::max(v, at(a - 1, b + 2) - step_to(-1, 2));
                         }
                     for (int ui : bx.nodes) {
                         const size_t u = size_t(ui);
@@ -1176,11 +1265,13 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     };
     // The nozzle around printed material: each column's height spread over the tip face, then down the hotend cone.
     const float  kHoldNone    = -1e30f;
-    const double hold_tan_eff = P.env_tan / 1.0824;
-    const float  hold_step1   = float(hold_tan_eff * G.g), hold_step2 = float(hold_tan_eff * G.g * std::sqrt(2.));
+    // 5x5 chamfer, as the clearance analysis's cone (2.75 % over Euclidean at most).
+    const double hold_tan_eff = P.env_tan / 1.0275;
+    const float  hold_step1   = float(hold_tan_eff * G.g), hold_step2 = float(hold_tan_eff * G.g * std::sqrt(2.)),
+                 hold_step5   = float(hold_tan_eff * G.g * std::sqrt(5.));
     auto hold_step_to = [&](int da, int db) {
-        return P.tilt > 0. ? float(P.tan_dir(P.env_deg, da, db) / 1.0824 * G.g * std::hypot(double(da), double(db)))
-                           : (da != 0 && db != 0 ? hold_step2 : hold_step1);
+        return P.tilt > 0. ? float(P.tan_dir(P.env_deg, da, db) / 1.0275 * G.g * std::hypot(double(da), double(db)))
+                           : (da != 0 && db != 0 ? (std::abs(da) + std::abs(db) == 3 ? hold_step5 : hold_step2) : hold_step1);
     };
     const int hold_flat_r = int(std::floor(P.tip_r / G.g + 1e-9));
     auto hold_spread = [&](const std::vector<float> &top) {
@@ -1202,6 +1293,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 if (b > 0)                  v = std::max(v, at(a, b - 1) - hold_step_to(0, -1));
                 if (a > 0 && b > 0)         v = std::max(v, at(a - 1, b - 1) - hold_step_to(-1, -1));
                 if (a < G.nx - 1 && b > 0)  v = std::max(v, at(a + 1, b - 1) - hold_step_to(1, -1));
+                if (a > 1 && b > 0)         v = std::max(v, at(a - 2, b - 1) - hold_step_to(-2, -1));
+                if (a < G.nx - 2 && b > 0)  v = std::max(v, at(a + 2, b - 1) - hold_step_to(2, -1));
+                if (a > 0 && b > 1)         v = std::max(v, at(a - 1, b - 2) - hold_step_to(-1, -2));
+                if (a < G.nx - 1 && b > 1)  v = std::max(v, at(a + 1, b - 2) - hold_step_to(1, -2));
             }
         for (int b = G.ny - 1; b >= 0; -- b)
             for (int a = G.nx - 1; a >= 0; -- a) {
@@ -1210,6 +1305,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 if (b < G.ny - 1)                 v = std::max(v, at(a, b + 1) - hold_step_to(0, 1));
                 if (a < G.nx - 1 && b < G.ny - 1) v = std::max(v, at(a + 1, b + 1) - hold_step_to(1, 1));
                 if (a > 0 && b < G.ny - 1)        v = std::max(v, at(a - 1, b + 1) - hold_step_to(-1, 1));
+                if (a < G.nx - 2 && b < G.ny - 1) v = std::max(v, at(a + 2, b + 1) - hold_step_to(2, 1));
+                if (a > 1 && b < G.ny - 1)        v = std::max(v, at(a - 2, b + 1) - hold_step_to(-2, 1));
+                if (a < G.nx - 1 && b < G.ny - 2) v = std::max(v, at(a + 1, b + 2) - hold_step_to(1, 2));
+                if (a > 0 && b < G.ny - 2)        v = std::max(v, at(a - 1, b + 2) - hold_step_to(-1, 2));
             }
         return flat;
     };
@@ -1815,47 +1914,45 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
             clip_ol = union_ex(clip_ol);
             outline = clip_ol;
-            const double dz     = std::max(0.02, 0.25 * P.h);
-            const double to_msh = surf.ground - zmin; // print frame -> mesh (slice) frame
-            const double z0     = std::floor((p.smin - 1e-3) / dz) * dz;
-            std::vector<int> lvl(G.cells.size(), -1);
-            std::map<int, std::array<int, 4>> lv_box; // level -> column window i0, j0, i1, j1
+            // UNLAYERED_MOD: the real outline is the top surface itself: the mesh's facets that are gentle enough for a
+            // curved layer, at this top's height, projected onto the plate. No grid and no cut levels: a union of cuts at
+            // fine levels (each taking over 0.5 mm along a rising rim) left a scallop at every hand-over, the rim's loops
+            // a smoothed zigzag instead of an arc; the cells' edge against the steep side stepped with the raster.
+            // The cells (grown 2 g) only say which part of the projection is this top's.
+            const double to_prt = zmin - surf.ground; // mesh (slice) frame -> print frame
+            BoundingBox  pbb;
             for (int u : p.cells) {
                 const Cell &c = G.cells[u];
-                if (! c.ok || c.patch != pid) continue;
-                const int v = std::max(0, int(std::floor((double(c.s) - 1e-3 - z0) / dz)));
-                lvl[u] = v;
-                auto it = lv_box.find(v);
-                if (it == lv_box.end())
-                    lv_box.emplace(v, std::array<int, 4>{ G.ci(c), G.cj(c), G.ci(c), G.cj(c) });
-                else {
-                    std::array<int, 4> &b = it->second;
-                    b[0] = std::min(b[0], G.ci(c)); b[1] = std::min(b[1], G.cj(c));
-                    b[2] = std::max(b[2], G.ci(c)); b[3] = std::max(b[3], G.cj(c));
-                }
+                pbb.merge(Point::new_scale(G.cx(G.ci(c)), G.cy(G.cj(c))));
             }
-            std::vector<int>   lv_ids;
-            std::vector<float> lv_zs;
-            for (const auto &[v, b] : lv_box) { lv_ids.push_back(v); lv_zs.push_back(float(z0 + v * dz + to_msh)); }
-            std::vector<ExPolygons> lv_cut;
-            if (! lv_zs.empty()) {
-                MeshSlicingParamsEx msp;
-                msp.closing_radius = object.config().slice_closing_radius.value;
-                lv_cut = slice_mesh_ex(its, lv_zs, msp);
+            pbb.offset(coord_t(scale_(3. * G.g)));
+            Polygons tris;
+            for (const auto &f : its.indices) {
+                const Vec3f &a = its.vertices[f(0)], &b = its.vertices[f(1)], &c = its.vertices[f(2)];
+                const Vec3d  n = (b - a).cross(c - a).cast<double>();
+                // Up to 60 deg, not the max angle: the projection is only the edge against the sides (walls stand at 70-90 deg).
+                // At the max angle a coarse mesh's big facets just over it punched triangular holes into a deck and cut a
+                // bow tip off its rim; which part is a curved top stays the cells' call (the zone below).
+                if (n.z() <= 0. || slope_deg(n, P.up) > std::max(60., P.max_angle))
+                    continue;
+                const double zlo = std::min({ a.z(), b.z(), c.z() }) + to_prt, zhi = std::max({ a.z(), b.z(), c.z() }) + to_prt;
+                if (zhi < p.smin - 0.5 || zlo > p.smax + 0.5)
+                    continue;
+                Polygon t{ Point::new_scale(a.x(), a.y()), Point::new_scale(b.x(), b.y()), Point::new_scale(c.x(), c.y()) };
+                const BoundingBox tb = get_extents(t);
+                if (! pbb.overlap(tb) || t.area() <= 0.)
+                    continue;
+                tris.emplace_back(std::move(t));
             }
-            std::vector<ExPolygons> lv_real(lv_ids.size());
-            tbb::parallel_for(tbb::blocked_range<size_t>(0, lv_ids.size()), [&](const tbb::blocked_range<size_t> &r) {
-                for (size_t q = r.begin(); q < r.end(); ++ q) {
-                    const int v = lv_ids[q];
-                    if (lv_cut[q].empty()) continue;
-                    const std::array<int, 4> &b = lv_box.at(v);
-                    const ExPolygons zone = cells_to_expolygons_smooth(G, [&](const Cell &c) { return lvl[&c - G.cells.data()] == v; },
-                                                                       b[0] - 1, b[1] - 1, b[2] + 1, b[3] + 1);
-                    lv_real[q] = intersection_ex(offset_ex(zone, float(scale_(2. * G.g))), lv_cut[q]);
-                }
-            });
-            for (ExPolygons &e : lv_real) append(real, std::move(e));
-            real = intersection_ex(union_ex(real), clip_ol);
+            if (! tris.empty()) {
+                // A micron's closing fuses the shared edges of neighbouring facets.
+                const ExPolygons top_proj = closing_ex(tris, 1000.f);
+                const ExPolygons zone     = offset_ex(cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }),
+                                                      float(scale_(2. * G.g)));
+                real = intersection_ex(intersection_ex(zone, top_proj), clip_ol);
+                // Grow the cells out to the top's true edge, never into the parts of the projection this top does not own.
+                outline = intersection_ex(top_proj, clip_ol);
+            }
             // A cut that failed (an open mesh) must not cost the top its outline: the old per-layer outline then.
             if (real.empty())
                 for (int L : used) {
@@ -1876,7 +1973,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
         p.layer_footprint.assign(P.n, ExPolygons());
         for (int k = 0; k < P.n; ++ k) {
-            const ExPolygons tk = smooth(cells_to_expolygons_smooth(G, [pid, k](const Cell &c) { return c.ok && c.patch == pid && c.kmin <= k; }));
+            // The ramp's steps outlined along the kmin field's own contour (k + 0.5), not the zigzag edge of the cell mask.
+            const std::function<float(const Cell &)> kval = [](const Cell &c) { return float(c.kmin); };
+            const ExPolygons tk = smooth(intersection_ex(
+                cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }, 0, 0, -1, -1, &kval, float(k) + 0.5f),
+                offset_ex(tiles, float(scale_(0.5 * G.g)))));
             p.layer_footprint[k] = k == P.n - 1 ? p.footprint :
                 smooth(opening_ex(intersection_ex(reach_outline(tk, outline, 1.5 * G.g), p.footprint), float(scale_(0.5 * G.g))));
         }
@@ -1905,10 +2006,17 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // footprints from before: the band removed under the strip is the same [S - T, S] whichever top prints over it.
     if (n_shingled > 0) {
         const float fuse = float(scale_(0.02));
+        // UNLAYERED_MOD: the strips are outlined along the kmax field's own contour (k + 0.5), averaged over the earlier
+        // tops' columns (kmax = n where nothing is handed over), not along the cell squares: a seam across a gentle slope
+        // (Benchy's bow deck, two height bands) zigzagged 0.25 mm with the raster. Each strip is computed once and both
+        // sides of the seam use the same polygons, so the later top's gain is exactly the earlier top's loss.
+        std::vector<std::vector<ExPolygons>> strips(patches.size());
+        std::vector<std::vector<char>>       srcs(patches.size());
         for (Patch &pb : patches) {
             const int pid = int(&pb - patches.data());
             ExPolygons from; // the earlier tops' outlines
-            std::vector<char> src(patches.size(), 0);
+            std::vector<char> &src = srcs[pid];
+            src.assign(patches.size(), 0);
             for (size_t u = 0; u < NN; ++ u)
                 if (cov_of[u] == pid && ! src[G.cells[u].patch]) {
                     src[G.cells[u].patch] = 1;
@@ -1918,14 +2026,25 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (from.empty())
                 continue;
             from = offset_ex(union_ex(from), fuse);
-            auto strip = [&](int k) {
-                return intersection_ex(offset_ex(cells_to_expolygons(G, [&](const Cell &c) {
-                    const size_t u = size_t(&c - G.cells.data());
-                    return cov_of[u] == pid && c.kmax <= k; }), fuse), from);
+            const ExPolygons raw_all = cells_to_expolygons(G, [&](const Cell &c) { return cov_of[size_t(&c - G.cells.data())] == pid; });
+            const std::function<float(const Cell &)> kmx = [&](const Cell &c) {
+                return cov_of[size_t(&c - G.cells.data())] == pid ? float(c.kmax) : float(P.n);
             };
-            const ExPolygons all = strip(P.n - 1);
+            const auto dom = [&](const Cell &c) {
+                const size_t u = size_t(&c - G.cells.data());
+                return cov_of[u] == pid || (c.ok && c.patch >= 0 && src[c.patch]);
+            };
+            auto strip = [&](int k) {
+                return intersection_ex(intersection_ex(
+                    cells_to_expolygons_smooth(G, dom, 0, 0, -1, -1, &kmx, float(k) + 0.5f),
+                    offset_ex(raw_all, float(scale_(G.g)))), from);
+            };
+            std::vector<ExPolygons> &sv = strips[pid];
+            sv.assign(P.n, ExPolygons());
+            for (int k = 0; k < P.n; ++ k) sv[k] = strip(k);
+            const ExPolygons &all = sv[P.n - 1];
             for (int k = 0; k < P.n; ++ k) {
-                const ExPolygons sk = k == P.n - 1 ? all : strip(k);
+                const ExPolygons &sk = sv[k];
                 if (! sk.empty())
                     pb.layer_footprint[k] = union_ex(pb.layer_footprint[k], sk);
                 pb.handoff[k] = diff_ex(all, sk); // the earlier top prints layer k there
@@ -1936,11 +2055,13 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         for (Patch &pa : patches) {
             const int pid = int(&pa - patches.data());
             for (int k = 0; k < P.n; ++ k) {
-                const ExPolygons sk = offset_ex(cells_to_expolygons(G, [&](const Cell &c) {
-                    const size_t u = size_t(&c - G.cells.data());
-                    return c.ok && c.patch == pid && cov_of[u] >= 0 && c.kmax <= k; }), fuse);
+                ExPolygons sk;
+                for (size_t b = 0; b < patches.size(); ++ b)
+                    if (! strips[b].empty() && srcs[b][pid])
+                        append(sk, strips[b][k]);
                 if (sk.empty())
                     continue;
+                sk = union_ex(sk);
                 pa.layer_footprint[k] = opening_ex(diff_ex(pa.layer_footprint[k], sk), float(scale_(0.5 * G.g)));
                 pa.handoff[k]         = intersection_ex(sk, pa.fp0); // the later top prints layer k there
             }
