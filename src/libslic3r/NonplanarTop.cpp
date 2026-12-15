@@ -129,6 +129,9 @@ struct Cell
     int     kmax  = 0;
     // Jump-ahead: the layer this node's top prints at instead of its own host (-1: its own host). See np_jump.
     int     jump = -1;
+    // np_underfill: a top's surface carried on under a feature standing on it (virt), and that feature's node (on_top)
+    bool    virt   = false;
+    bool    on_top = false;
 };
 
 struct Grid
@@ -1070,6 +1073,194 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
         for (Cell &c : G.cells) c.kmax = P.n;
     }
+    // UNLAYERED_MOD (np_underfill): a top carried on under a feature that stands on it. Where a feature rises out of a
+    // gentle top (Benchy's chimney out of its roof) the column's topmost surface is the feature's, and the top had a
+    // hole around it: its curved layers wrapped the feature, which was printed flat through the top's height range, and
+    // the top was two tops on either side of it. A column whose own top is not gentle, but that is surrounded by one
+    // gentle surface (top cells in at least 7 of 8 directions within 3 mm, one plane to within half a layer) and is
+    // solid through that plane, gets a node on the plane (virt): the top runs on under the feature as one surface, and
+    // the feature's node above it (on_top) is printed after it (np_underfill below: the cut, the transition layers from
+    // the curved surface up to the feature's first flat layer, the feature's layers held to after the shell). A column
+    // not solid there (the chimney's bore) stays a hole in the top. Only with nonplanar_hold_back (the feature is
+    // printed after the top). NPTOP_NO_UNDERFILL=1: off.
+    std::vector<float> vfield(size_t(G.ncols()), std::numeric_limits<float>::quiet_NaN()); // the top's height near a virt
+    std::vector<int>   virt_of(size_t(G.ncols()), -1); // column -> its virt node
+    if (P.hold_back && std::getenv("NPTOP_NO_UNDERFILL") == nullptr) {
+        // (7 mm: across a feature's bore to the top on its far side, a chimney up to about 12 mm across)
+        const double R  = 7.0;
+        const int    r  = int(std::ceil(R / G.g));
+        struct Add { int col; int after; float s; float slope; };
+        std::vector<Add>   adds;
+        std::vector<float> fit(size_t(G.ncols()), std::numeric_limits<float>::quiet_NaN());
+        size_t n_cover = 0, n_fit = 0, n_solid = 0;
+        for (int b = 0; b < G.ny; ++ b)
+            for (int a = 0; a < G.nx; ++ a) {
+                const int ci = b * G.nx + a;
+                // per material span of the column (top down): the top it may stand on lies inside it
+                for (int k = 0; k < G.cnt[ci]; ++ k) {
+                    const Cell  &w  = G.cells[G.head[ci] + k];
+                    const double lo = double(w.bot) + P.T + P.h, hi = double(w.s) - P.h;
+                    if (! w.hit || hi <= lo) continue;
+                    auto in_span = [&](int q) -> int {
+                        int best = -1;
+                        for (int v = G.head[q]; v < G.head[q] + G.cnt[q]; ++ v) {
+                            const Cell &t = G.cells[v];
+                            if (t.ok && double(t.s) >= lo && double(t.s) <= hi && (best < 0 || t.s > G.cells[best].s)) best = v;
+                        }
+                        return best;
+                    };
+                    Eigen::Matrix3d M = Eigen::Matrix3d::Zero();
+                    Eigen::Vector3d rhs = Eigen::Vector3d::Zero();
+                    int oct = 0;
+                    for (int dj = -r; dj <= r; ++ dj)
+                        for (int di = -r; di <= r; ++ di) {
+                            if (di == 0 && dj == 0) continue;
+                            const double dx = di * G.g, dy = dj * G.g, d2 = dx * dx + dy * dy;
+                            if (d2 > R * R || ! G.inside(a + di, b + dj)) continue;
+                            const int v = in_span((b + dj) * G.nx + a + di);
+                            if (v < 0) continue;
+                            const double   wt = 1. / d2;
+                            const Eigen::Vector3d x(1., dx, dy);
+                            M += wt * x * x.transpose();
+                            rhs += wt * double(G.cells[v].s) * x;
+                            const double ang = std::atan2(dy, dx) + M_PI;
+                            oct |= 1 << (int(ang / (M_PI / 4.)) & 7);
+                        }
+                    int cover = 0;
+                    for (int o = 0; o < 8; ++ o) cover += (oct >> o) & 1;
+                    if (cover < 7) continue;
+                    ++ n_cover;
+                    const Eigen::Vector3d c = M.ldlt().solve(rhs);
+                    if (! c.allFinite()) continue;
+                    double res = 0.;
+                    for (int dj = -r; dj <= r; ++ dj)
+                        for (int di = -r; di <= r; ++ di) {
+                            const double dx = di * G.g, dy = dj * G.g;
+                            if ((di == 0 && dj == 0) || dx * dx + dy * dy > R * R || ! G.inside(a + di, b + dj)) continue;
+                            const int v = in_span((b + dj) * G.nx + a + di);
+                            if (v < 0) continue;
+                            res = std::max(res, std::abs(double(G.cells[v].s) - (c[0] + c[1] * dx + c[2] * dy)));
+                        }
+                    const double slope = std::atan(std::hypot(c[1], c[2])) * 180. / M_PI;
+                    if (std::getenv("NPTOP_DEBUG_UF") != nullptr && std::abs(G.cy(b)) < 0.13 && G.cx(a) > -9 && G.cx(a) < -1)
+                        std::fprintf(stderr, "np uf col %.2f,%.2f node %d: cover %d fit %.3f res %.3f slope %.1f\n", G.cx(a), G.cy(b), k, cover, c[0], res, slope);
+                    if (res > 0.5 * P.h || slope > P.max_angle || c[0] < lo || c[0] > hi) continue;
+                    // (a column that has that surface already is the top itself)
+                    bool has = false;
+                    for (int v = G.head[ci]; v < G.head[ci] + G.cnt[ci]; ++ v) has |= std::abs(double(G.cells[v].s) - c[0]) < P.h;
+                    if (has) continue;
+                    ++ n_fit;
+                    fit[size_t(ci)] = float(c[0]);
+                    adds.push_back({ ci, k, float(c[0]), float(slope) });
+                    ++ n_solid;
+                    break;
+                }
+            }
+        // Small features only (a chimney, a post, a pin): a region of carried-on columns over 40 mm2 or 10 mm across
+        // (a cabin's walls on a deck) stays as it was.
+        {
+            std::vector<int> add_of(size_t(G.ncols()), -1), comp(adds.size(), -1);
+            for (size_t k = 0; k < adds.size(); ++ k) add_of[size_t(adds[k].col)] = int(k);
+            std::vector<char> drop(adds.size(), 0);
+            for (size_t k0 = 0; k0 < adds.size(); ++ k0) {
+                if (comp[k0] >= 0) continue;
+                std::vector<size_t> members{ k0 }, stack{ k0 };
+                comp[k0] = int(k0);
+                int a0 = G.nx, a1 = -1, b0 = G.ny, b1 = -1;
+                while (! stack.empty()) {
+                    const size_t k = stack.back(); stack.pop_back();
+                    const int a = adds[k].col % G.nx, b = adds[k].col / G.nx;
+                    a0 = std::min(a0, a); a1 = std::max(a1, a); b0 = std::min(b0, b); b1 = std::max(b1, b);
+                    const int nb[8][2] = { {1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1} };
+                    for (const auto &d : nb) {
+                        if (! G.inside(a + d[0], b + d[1])) continue;
+                        const int q = add_of[size_t((b + d[1]) * G.nx + a + d[0])];
+                        if (q < 0 || comp[size_t(q)] >= 0) continue;
+                        comp[size_t(q)] = int(k0);
+                        members.push_back(size_t(q));
+                        stack.push_back(size_t(q));
+                    }
+                }
+                const double area = double(members.size()) * G.g * G.g;
+                const double span = std::max(a1 - a0 + 1, b1 - b0 + 1) * G.g;
+                if (area > 40. || span > 10. || area < 2.)
+                    for (size_t k : members) drop[k] = 1;
+                if (std::getenv("NPTOP_DEBUG") != nullptr && area >= 2.)
+                    std::fprintf(stderr, "np underfill region (%.1f,%.1f)-(%.1f,%.1f) %.1f mm2 s %.3f: %s\n", G.cx(a0), G.cy(b0), G.cx(a1), G.cy(b1), area,
+                                 adds[k0].s, drop[k0] ? "too big" : "kept");
+            }
+            std::vector<Add> kept;
+            for (size_t k = 0; k < adds.size(); ++ k)
+                if (! drop[k]) kept.push_back(adds[k]); else fit[size_t(adds[k].col)] = std::numeric_limits<float>::quiet_NaN();
+            n_solid = kept.size();
+            adds    = std::move(kept);
+        }
+        if (std::getenv("NPTOP_DEBUG") != nullptr)
+            std::fprintf(stderr, "np underfill: %zu spans surrounded, %zu on one plane, %zu kept (small features)\n", n_cover, n_fit, n_solid);
+        if (! adds.empty()) {
+            std::vector<int> add_of(size_t(G.ncols()), -1);
+            for (size_t k = 0; k < adds.size(); ++ k) add_of[size_t(adds[k].col)] = int(k);
+            std::vector<Cell> cells;
+            cells.reserve(G.cells.size() + adds.size());
+            std::vector<int> head(size_t(G.ncols())), cnt(size_t(G.ncols()));
+            for (int ci = 0; ci < G.ncols(); ++ ci) {
+                head[size_t(ci)] = int(cells.size());
+                const int ak = add_of[size_t(ci)];
+                for (int k = 0; k < G.cnt[ci]; ++ k) {
+                    cells.push_back(G.cells[G.head[ci] + k]);
+                    if (ak >= 0 && adds[size_t(ak)].after == k) {
+                        cells.back().on_top = true;
+                        Cell v  = cells.back();
+                        v.on_top = false;
+                        v.virt   = true;
+                        v.hit    = true;
+                        v.s      = adds[size_t(ak)].s;
+                        v.slope  = adds[size_t(ak)].slope;
+                        v.ok     = true;
+                        v.why    = 0;
+                        v.patch  = -1;
+                        v.kmin   = 0;
+                        v.kclip  = 0;
+                        virt_of[size_t(ci)] = int(cells.size());
+                        cells.push_back(v);
+                    }
+                }
+                cnt[size_t(ci)] = int(cells.size()) - head[size_t(ci)];
+                for (int k = 0; k < cnt[size_t(ci)]; ++ k) cells[size_t(head[size_t(ci)] + k)].level = k;
+            }
+            G.cells = std::move(cells);
+            G.head  = std::move(head);
+            G.cnt   = std::move(cnt);
+            // the height field for sampling the carried-on surface: the fit, and the top's own cells next to it
+            for (const Add &ad : adds) {
+                const int a = ad.col % G.nx, b = ad.col / G.nx;
+                for (int dj = -2; dj <= 2; ++ dj)
+                    for (int di = -2; di <= 2; ++ di) {
+                        if (! G.inside(a + di, b + dj)) continue;
+                        const size_t q = size_t((b + dj) * G.nx + a + di);
+                        if (! std::isnan(fit[q])) vfield[q] = fit[q];
+                        else if (G.cnt[q] > 0 && G.cells[G.head[q]].ok) vfield[q] = G.cells[G.head[q]].s;
+                    }
+            }
+            if (std::getenv("NPTOP_DEBUG") != nullptr)
+                std::fprintf(stderr, "np underfill: %zu columns carry a top on under a feature\n", adds.size());
+        }
+    }
+    // The carried-on surface at a point (bilinear over the columns that have it), NaN off it.
+    auto vsample = [&G, &vfield](double x, double y) -> double {
+        const double fx = (x - G.x0) / G.g, fy = (y - G.y0) / G.g;
+        const int    a  = int(std::floor(fx)), b = int(std::floor(fy));
+        double sw = 0., sv = 0.;
+        for (int dj = 0; dj <= 1; ++ dj)
+            for (int di = 0; di <= 1; ++ di) {
+                if (! G.inside(a + di, b + dj)) continue;
+                const float v = vfield[size_t((b + dj) * G.nx + a + di)];
+                if (std::isnan(v)) continue;
+                const double w = (di ? fx - a : 1. - (fx - a)) * (dj ? fy - b : 1. - (fy - b)) + 1e-9;
+                sw += w; sv += w * v;
+            }
+        return sw > 0. ? sv / sw : std::numeric_limits<double>::quiet_NaN();
+    };
     const size_t NN = G.cells.size();
     const auto   t_grid = std::chrono::steady_clock::now();
     // Hold-back islands (see the passes around the patch loop): per column, the highest printed point of material that is not a
@@ -1277,6 +1468,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                 const Cell &q = G.cells[u];
                                 if (! q.hit || double(q.bot) >= H - 1e-6)
                                     continue; // nothing of this span is printed yet
+                                if (q.on_top && virt_of[ci] >= 0) {
+                                    // a feature on a carried-on top: printed after that top (np_underfill)
+                                    const Cell &vc = G.cells[size_t(virt_of[ci])];
+                                    if (vc.ok && vc.patch >= 0 && H <= patches[vc.patch].host_ref + 1e-6)
+                                        continue;
+                                }
                                 // a held island: printed up to its pause so far
                                 const double cap = H <= double(colcap_ref[ci]) + 1e-6 ? double(colcap[ci]) : 1e30;
                                 if (double(q.bot) >= cap - 1e-6)
@@ -2368,7 +2565,13 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
             if (! tris.empty()) {
                 // A micron's closing fuses the shared edges of neighbouring facets.
-                const ExPolygons top_proj = closing_ex(tris, 1000.f);
+                ExPolygons top_proj = closing_ex(tris, 1000.f);
+                // np_underfill: the top carried on under a feature has no facets of its own there (the mesh has the
+                // feature's): its carried-on columns are top surface too
+                {
+                    const ExPolygons va = cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.virt && c.ok && c.patch == pid; });
+                    if (! va.empty()) top_proj = union_ex(top_proj, offset_ex(va, float(scale_(G.g))));
+                }
                 const ExPolygons zone     = offset_ex(cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }),
                                                       float(scale_(2. * G.g)));
                 real = intersection_ex(intersection_ex(zone, top_proj), clip_ol);
@@ -2567,6 +2770,18 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
     }
 
+    if (const char *cp = std::getenv("NPTOP_DEBUG_CELLS")) {
+        // every node: x y (slice frame) level s bot slope why ok patch kmin
+        if (FILE *f = std::fopen(cp, "w")) {
+            for (int b = 0; b < G.ny; ++ b)
+                for (int a = 0; a < G.nx; ++ a)
+                    for (int u = G.first(a, b); u < G.last(a, b); ++ u) {
+                        const Cell &c = G.cells[u];
+                        std::fprintf(f, "%.3f %.3f %d %.3f %.3f %.1f %d %d %d %d\n", G.cx(a), G.cy(b), c.level, c.s, c.bot, c.slope, int(c.why), int(c.ok), c.patch, c.kmin);
+                    }
+            std::fclose(f);
+        }
+    }
     if (const char *map_path = std::getenv("NPTOP_DEBUG_MAP")) {
         // Binary PPM, one pixel per column (its topmost node), +Y up: reason colour; curved cells shaded by kmin.
         static const unsigned char col[9][3] = { {40, 200, 60}, {0, 0, 0}, {120, 120, 255}, {230, 60, 60},
@@ -2609,7 +2824,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // left open even if a fill fails or a footprint sliver is too thin to fill.
     // The patch's own surface at p: the topmost hit if it lies within [lo, hi]; for a top under another one, the highest
     // up-facing hit within [lo, hi]. NaN if none.
-    auto surface_in = [&surf, &mesh](const Vec2d &p, double lo, double hi, bool lower) -> double {
+    auto surface_in = [&surf, &mesh, &vsample](const Vec2d &p, double lo, double hi, bool lower) -> double {
+        // a top carried on under a feature: its fitted plane (the mesh has the feature there)
+        if (const double v = vsample(p.x(), p.y()); ! std::isnan(v) && v >= lo && v <= hi) {
+            const Surface3::Hit h0 = surf.down(p.x(), p.y());
+            if (! h0.hit || surf.to_print(h0.z) > v + 1e-3) return v;
+        }
         const Surface3::Hit h = surf.down(p.x(), p.y());
         if (h.hit) {
             const double s = surf.to_print(h.z);
@@ -3213,6 +3433,77 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // and Z contouring lowers what sticks up (ContourZ.cpp, NonplanarZaaLimits::band_bottom).
     const bool   zaa_to_band = P.region != nullptr && P.region->zaa_enabled.value;
     const double zc_shift    = zaa_to_band ? -0.5 * P.h + std::clamp(P.region->zaa_min_z.value, 0., 0.5 * P.h) : 0.;
+    // np_underfill: per top carried on under a feature, the carried-on area and the feature's transition. The feature's
+    // material from the carried-on surface up to layer lb (print_z zb, the first layer at least half a layer over it
+    // everywhere) is printed as m transition layers between the curved surface and zb, right after the top's shell;
+    // its layers from lb + 1 up to the host are held (printed after the shell), above the host it prints as usual.
+    struct Under { int pid; int host; ExPolygons vr; double smin, smax, smean; int lb; double zb; int m; };
+    std::vector<Under> unders;
+    std::vector<int>   under_of(patches.size(), -1); // the feature whose transition prints after this top's shell
+    std::vector<char>  patch_virt(patches.size(), 0);
+    {
+        // one feature: the carried-on columns that touch (8-connected), whichever band of the top they joined; its
+        // transition goes after the latest of those bands
+        std::vector<int> fcomp(size_t(G.ncols()), -1);
+        std::vector<int> vcols;
+        for (int ci = 0; ci < G.ncols(); ++ ci)
+            if (virt_of[size_t(ci)] >= 0) {
+                const Cell &c = G.cells[size_t(virt_of[size_t(ci)])];
+                if (c.ok && c.patch >= 0) { vcols.push_back(ci); patch_virt[size_t(c.patch)] = 1; }
+            }
+        std::vector<char> is_v(size_t(G.ncols()), 0);
+        for (int ci : vcols) is_v[size_t(ci)] = 1;
+        int nf = 0;
+        for (int c0 : vcols) {
+            if (fcomp[size_t(c0)] >= 0) continue;
+            std::vector<int> stack{ c0 }, members;
+            fcomp[size_t(c0)] = nf;
+            while (! stack.empty()) {
+                const int ci = stack.back(); stack.pop_back();
+                members.push_back(ci);
+                const int a = ci % G.nx, b = ci / G.nx;
+                for (int db = -1; db <= 1; ++ db)
+                    for (int da = -1; da <= 1; ++ da) {
+                        if (! G.inside(a + da, b + db)) continue;
+                        const int q = (b + db) * G.nx + a + da;
+                        if (! is_v[size_t(q)] || fcomp[size_t(q)] >= 0) continue;
+                        fcomp[size_t(q)] = nf;
+                        stack.push_back(q);
+                    }
+            }
+            Under un{ -1, -1, {}, 1e30, -1e30, 0., -1, 0., 1 };
+            double ssum = 0.;
+            for (int ci : members) {
+                const Cell &c = G.cells[size_t(virt_of[size_t(ci)])];
+                un.smin = std::min(un.smin, double(c.s)); un.smax = std::max(un.smax, double(c.s)); ssum += c.s;
+                if (un.pid < 0 || patches[size_t(c.patch)].host_ref > patches[size_t(un.pid)].host_ref) un.pid = c.patch;
+            }
+            un.smean = ssum / double(members.size());
+            un.host  = patches[size_t(un.pid)].host;
+            const int fid = nf ++;
+            un.vr = cells_to_expolygons_smooth(G, [&fcomp, &virt_of, fid, &G](const Cell &c) {
+                return c.virt && virt_of[size_t(c.col)] >= 0 && &c == &G.cells[size_t(virt_of[size_t(c.col)])] && fcomp[size_t(c.col)] == fid;
+            });
+            for (int l = 0; l < int(layers.size()); ++ l)
+                if (layers[l]->print_z >= un.smax + 0.5 * P.h - 1e-6) { un.lb = l; break; }
+            if (un.vr.empty() || un.lb < 0 || under_of[size_t(un.pid)] >= 0) continue;
+            un.zb = layers[un.lb]->print_z;
+            // no transition layer thicker than 1.2 layers where the surface is lowest
+            un.m  = std::max(1, int(std::ceil((un.zb - un.smin) / (1.2 * P.h) - 1e-9)));
+            under_of[size_t(un.pid)] = int(unders.size());
+            if (std::getenv("NPTOP_DEBUG") != nullptr)
+                std::fprintf(stderr, "np underfill feature %d: %zu columns s %.3f..%.3f, after top %d (host %d): %d transition layers up to %.3f (layer %d)\n", fid,
+                             members.size(), un.smin, un.smax, un.pid, un.host, un.m, un.zb, un.lb);
+            unders.push_back(std::move(un));
+        }
+    }
+    // the carried-on area where its surface is under z, grown a little over the feature's wall (the feature above it
+    // is not this top's material: the cut treats it as air)
+    auto virt_under = [&](int pid, double z) {
+        const std::function<float(const Cell &)> above = [z](const Cell &c) { return c.s - float(z); };
+        return offset_ex(cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.virt && c.ok && c.patch == pid; }, 0, 0, -1, -1, &above, 0.f),
+                         float(scale_(0.3)));
+    };
     // Every top's cut planes, sliced in one go (they mostly coincide: the same layers, the same kclip values).
     std::vector<float> zs_sorted;
     for (const Patch &p : patches) {
@@ -3330,7 +3621,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         for (size_t w = 0; w < want.size(); ++ w) {
             const auto [l, q] = want[w];
             const size_t si = size_t(std::lower_bound(zs_sorted.begin(), zs_sorted.end(), zs[w]) - zs_sorted.begin());
-            ExPolygons c = diff_ex(zone[q], si < sec.size() && zs_sorted[si] == zs[w] ? sec[si] : ExPolygons());
+            ExPolygons c = diff_ex(zone[q], si < sec.size() && zs_sorted[si] == zs[w] ?
+                (patch_virt[size_t(pid)] ? diff_ex(sec[si], virt_under(pid, zs[w])) : sec[si]) : ExPolygons());
             if (double(max_bot) > layers[l]->slice_z - 1e-6 && ! c.empty()) {
                 if (excl_layer != l) {
                     excl_layer = l;
@@ -3570,6 +3862,35 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
             held_islands = std::move(sm);
         }
+        // np_underfill: the feature's layers up to lb are the transition's (not held, cut above the carried-on surface);
+        // its layers from lb + 1 to the host are held whatever the search found (they stand on the shell).
+        for (const Under &un : unders) {
+            const ExPolygons vr_g = offset_ex(un.vr, float(scale_(0.5)));
+            std::vector<HeldIsland> next;
+            for (HeldIsland &h : held_islands) {
+                // (only the feature's own height: from the carried-on surface up)
+                if (h.layer > un.lb || layers[h.layer]->print_z <= un.smin - 1e-6) { next.push_back(std::move(h)); continue; }
+                for (ExPolygon &e : diff_ex(ExPolygons{ h.area }, vr_g))
+                    if (std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR >= 0.3) next.push_back({ h.pid, h.layer, std::move(e), h.cols, h.host_ref });
+            }
+            held_islands = std::move(next);
+            const Patch &pt = patches[size_t(un.pid)];
+            for (int l = un.lb + 1; l <= un.host && l < int(layers.size()); ++ l) {
+                ExPolygons have;
+                for (const HeldIsland &h : held_islands) if (h.layer == l) have.push_back(h.area);
+                for (ExPolygon &e : diff_ex(intersection_ex(layers[l]->lslices, vr_g), have))
+                    if (std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR >= 0.3) {
+                        std::vector<int> cols = island_cols(e);
+                        held_islands.push_back({ un.pid, l, std::move(e), std::move(cols), pt.host_ref });
+                    }
+            }
+            for (int l = 0; l <= un.lb && l < int(layers.size()); ++ l) {
+                ExPolygons va;
+                for (size_t q = 0; q < patches.size(); ++ q)
+                    if (patch_virt[q]) append(va, virt_under(int(q), layers[l]->slice_z));
+                append(cut[l], intersection_ex(intersection_ex(layers[l]->lslices, union_ex(va)), vr_g));
+            }
+        }
         for (const HeldIsland &h : held_islands) {
             append(cut[h.layer], ExPolygons{ h.area });
             // the layer under a held island pauses there: its surface is covered later, so it is not ironed
@@ -3719,6 +4040,18 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 const float      eps = float(scale_(0.05));
                 ExPolygons       c   = opening_ex(union_ex(cut[l]), eps);
                 if (c.empty()) continue;
+                // np_underfill: around a feature the top was carried on under, the planar layers under the top keep
+                // only what is more than a speck (the cut zones of the top's bands and the feature's walls leave walled
+                // slivers there, under the shell)
+                for (const Under &un : unders) {
+                    // (the top's shell depth around the feature, up to its host)
+                    if (l > un.host || layers[l]->print_z < un.smin - P.T - P.h) continue;
+                    const ExPolygons near = offset_ex(un.vr, float(scale_(1.5)));
+                    for (const ExPolygon &e : diff_ex(layers[l]->lslices, c))
+                        if (std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR < 2.5 && ! intersection_ex(ExPolygons{ e }, near).empty())
+                            c.push_back(e);
+                    c = union_ex(c);
+                }
                 if (edge_sigma > 0) {
                     // the planar rest's edges along the cut smoothed: the layer's outline and the areas printed on their
                     // own (held islands, a jump-ahead's side trip) stay as they are
@@ -3780,7 +4113,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
 
     // Held islands: after the shell of their top, one more child collection per layer (the G-code writes every child as its own
     // layer), flat at the layer's own print_z, on the island's layer below: walls and solid lines.
-    for (size_t si = 0; si < shells.size() && (! held_islands.empty() || std::any_of(jump_pieces.begin(), jump_pieces.end(), [](const auto &v) { return ! v.empty(); })); ++ si) {
+    for (size_t si = 0; si < shells.size() && (! held_islands.empty() || ! unders.empty() || std::any_of(jump_pieces.begin(), jump_pieces.end(), [](const auto &v) { return ! v.empty(); })); ++ si) {
         const int    pid    = shell_pid[si];
         LayerRegion *layerm = shells[si].first;
         const double hz     = layerm->layer()->print_z;
@@ -3805,6 +4138,88 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         std::map<int, ExPolygons> trip_any;
         for (auto &[l, a] : trip) { trip_any[l] = a.first; append(trip_any[l], a.second); }
         std::vector<ExtrusionEntityCollection *> front;
+        // np_underfill: the feature's transition layers, right after the top's shell (its first shell only), before the
+        // held islands. Layer j of m lies between the carried-on surface s and zb at s + (zb - s) j / m: the first
+        // follows the top, the last is flat and the feature's flat layers go on from it. A bead's height is the local
+        // thickness (zb - s) / m, its flow with it.
+        if (under_of[size_t(pid)] >= 0 && std::find(shell_pid.begin(), shell_pid.begin() + si, pid) == shell_pid.begin() + si) {
+            const Under &un = unders[size_t(under_of[size_t(pid)])];
+            const ExPolygons sect = intersection_ex(orig_lslices[size_t(un.lb)], offset_ex(un.vr, float(scale_(0.5))));
+            for (int j = 1; j <= un.m && ! sect.empty(); ++ j) {
+                struct TJob { Polyline pl; ExtrusionRole role; Flow flow; };
+                std::vector<TJob> tj;
+                double d = 0.5 * ext_flow.scaled_width();
+                for (int li = 0; li < n_loops; ++ li) {
+                    if (li == 1) d += 0.5 * (ext_flow.scaled_spacing() + perim_flow.scaled_spacing());
+                    else if (li > 1) d += perim_flow.scaled_spacing();
+                    const ExPolygons loops = offset_ex(sect, -float(d));
+                    if (loops.empty()) break;
+                    for (const ExPolygon &ex : loops)
+                        for (const Polygon &pg : to_polygons(ex))
+                            tj.push_back({ pg.split_at_first_point(), li == 0 ? erExternalPerimeter : erPerimeter, li == 0 ? ext_flow : perim_flow });
+                }
+                const Flow &last_flow = n_loops == 1 ? ext_flow : perim_flow;
+                for (const ExPolygon &ex : offset_ex(sect, -float(d + 0.5 * last_flow.scaled_width() + 0.35 * solid_flow.scaled_width()))) {
+                    std::unique_ptr<Fill> fl(Fill::new_from_type(ipMonotonic));
+                    fl->set_bounding_box(object.bounding_box());
+                    fl->layer_id        = un.lb;
+                    fl->z               = un.zb;
+                    fl->spacing         = solid_flow.spacing();
+                    fl->angle           = float(Geometry::deg2rad(45. + 90. * (j % 2)));
+                    fl->fixed_angle     = true;
+                    fl->link_max_length = coord_t(scale_(3. * fl->spacing));
+                    fl->overlap         = 0;
+                    FillParams fp;
+                    fp.density   = 1.f;
+                    fp.monotonic = true;
+                    Surface sf(stInternalSolid, ex);
+                    Polylines lines;
+                    try { lines = fl->fill_surface(&sf, fp); } catch (const Slic3r::CriticalException &) { lines.clear(); }
+                    for (Polyline &pl : lines) tj.push_back({ std::move(pl), erSolidInfill, solid_flow });
+                }
+                auto *coll = new ExtrusionEntityCollection();
+                coll->no_sort = true;
+                for (const TJob &t : tj) {
+                    if (t.pl.points.size() < 2) continue;
+                    // resampled, each point at its height; runs of about the same thickness are one path
+                    std::vector<Vec2d> xy;
+                    for (size_t i = 0; i + 1 < t.pl.points.size(); ++ i) {
+                        const Vec2d a = unscale(t.pl.points[i]), b = unscale(t.pl.points[i + 1]);
+                        const int   ns = std::max(1, int(std::ceil((b - a).norm() / 0.3)));
+                        for (int q = 0; q < ns; ++ q) xy.push_back(a + (b - a) * (double(q) / ns));
+                    }
+                    xy.push_back(unscale(t.pl.points.back()));
+                    std::vector<double> zz(xy.size()), th(xy.size());
+                    for (size_t i = 0; i < xy.size(); ++ i) {
+                        double sv = vsample(xy[i].x(), xy[i].y());
+                        if (std::isnan(sv)) sv = un.smean;
+                        sv = std::clamp(sv, un.smin, un.smax);
+                        th[i] = std::max(0.04, (un.zb - sv) / un.m);
+                        zz[i] = un.zb - (un.m - j) * (un.zb - sv) / un.m;
+                    }
+                    size_t i0 = 0;
+                    while (i0 + 1 < xy.size()) {
+                        const double tb = std::round(th[i0] / 0.02) * 0.02;
+                        size_t i1 = i0 + 1;
+                        while (i1 + 1 < xy.size() && std::abs(std::round(th[i1] / 0.02) * 0.02 - tb) < 1e-9) ++ i1;
+                        const double tt = std::max(0.02, tb);
+                        const Flow   f  = t.flow.with_height(float(tt));
+                        auto *path = new ExtrusionPath(t.role, f.mm3_per_mm(), float(f.width()), float(tt));
+                        Polyline3 pl3;
+                        for (size_t i = i0; i <= i1; ++ i)
+                            pl3.append(Point3(coord_t(scale_(xy[i].x())), coord_t(scale_(xy[i].y())), coord_t(scale_(zz[i] - hz))));
+                        path->polyline        = std::move(pl3);
+                        path->z_contoured     = true;
+                        path->nonplanar_shell = true;
+                        coll->entities.push_back(path);
+                        ++ stats.shell_paths;
+                        i0 = i1;
+                    }
+                }
+                if (coll->entities.empty()) delete coll;
+                else shells[si].second->entities.push_back(coll);
+            }
+        }
         for (int pass_i = 0; pass_i < 2; ++ pass_i)
         for (const auto &[l, areas] : pass_i == 0 ? trip_any : by_layer) {
             const bool walls = pass_i == 1 || ! trip[l].first.empty();
