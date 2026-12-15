@@ -9041,7 +9041,9 @@ LayerResult GCode::process_layer(
                 }
             // Layers stay monotonic and distinct: each curved layer is tagged at its own highest point, or just above
             // the layer before it (a few um per curved layer, well under the next planar layer).
-            tag_z = std::max(tag_z + std::min(0.01, 0.5 * height / double(std::max<size_t>(1, n_curved))), zmax);
+            // UNLAYERED_MOD: (np_jump) a top printed ahead of its height reaches over the next planar layers: its tags stay
+            // under the next layer, or the layer list went 19.53 -> 19.25.
+            tag_z = std::max(tag_z + std::min(0.01, 0.5 * height / double(std::max<size_t>(1, n_curved))), std::min(zmax, print_z + 0.5 * height));
             // A layer with nothing but shells prints its first curved layer under its own header (np_shell_only).
             const bool merged = k == 0 && np_shell_only;
             if (! merged) {
