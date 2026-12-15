@@ -5819,7 +5819,7 @@ void PrintConfigDef::init_fff_params()
                       "pauses below the top and prints flat on top of its curved layers afterwards, so the curved top "
                       "runs under it instead of stopping in a flat ring around it. Experimental: check the preview.");
     def->mode     = comSimple;
-    def->set_default_value(new ConfigOptionBool(false));
+    def->set_default_value(new ConfigOptionBool(true));
 
     def = this->add("nonplanar_nozzle_tip_diameter", coFloat);
     def->label    = L("Nozzle tip diameter");
