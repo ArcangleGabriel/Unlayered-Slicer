@@ -1836,6 +1836,131 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                      std::chrono::duration<double, std::milli>(t_patches - t_grid).count(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_patches).count());
         std::fprintf(stderr, "np clearance: %zu calls, %zu passes, %.0f ms; grid %d x %d, %zu patches\n", clr_calls, clr_passes, clr_ms, G.nx, G.ny, patches.size());
     }
+    // UNLAYERED_MOD: no sliver curved layers. Where only a strip a bead or two wide clears a deeper curved layer (along
+    // a rim's inner edge, under the top of a band near its high end), that strip printed as a curved layer of its own:
+    // broken loops and gap-fill crumbs (Benchy's bow rim, the layer under the top one). Per top and per layer k below
+    // the top one, the cells that print k are opened (radius 0.75 mm: a strip under ~1.5 mm across, too narrow for a
+    // loop with room inside, goes; outside the top counts as outside); the strip's cells take one layer fewer and the
+    // planar part rises there instead (handed-over seam nodes too, at most up to their kmax). kmin only grows, the
+    // clearance is redone for what changed, and if any cell then fails even the top layer, all of it is undone.
+    if (P.n > 1 && std::getenv("NPTOP_NO_THIN") == nullptr) {
+        // Opening radius 0.75 mm (width under ~1.5 mm goes: at 0.5 mm, 1-1.5 mm strips still printed as one loop and
+        // gap fill) and minimum island 6 mm2; NPTOP_THIN_R / NPTOP_THIN_A override them for testing.
+        const double thin_r = std::getenv("NPTOP_THIN_R") ? std::atof(std::getenv("NPTOP_THIN_R")) : 0.75;
+        const double thin_a = std::getenv("NPTOP_THIN_A") ? std::atof(std::getenv("NPTOP_THIN_A")) : 6.;
+        const int r = std::max(1, int(std::ceil(thin_r / G.g - 1e-9)));
+        std::vector<int> kmin_before(NN);
+        for (size_t u = 0; u < NN; ++ u) kmin_before[u] = G.cells[u].kmin;
+        std::vector<int> thin_changed;
+        for (size_t pid = 0; pid < patches.size(); ++ pid) {
+            const Patch &p = patches[pid];
+            int a0 = G.nx, a1 = -1, b0 = G.ny, b1 = -1;
+            for (int u : p.cells) {
+                const Cell &c = G.cells[u];
+                if (! c.ok || c.patch != int(pid)) continue;
+                a0 = std::min(a0, G.ci(c)); a1 = std::max(a1, G.ci(c)); b0 = std::min(b0, G.cj(c)); b1 = std::max(b1, G.cj(c));
+            }
+            if (a1 < a0) continue;
+            const int bw = a1 - a0 + 1, bh = b1 - b0 + 1;
+            std::vector<int> node(size_t(bw) * bh, -1);
+            for (int u : p.cells) {
+                const Cell &c = G.cells[u];
+                if (! c.ok || c.patch != int(pid)) continue;
+                node[size_t(G.cj(c) - b0) * bw + (G.ci(c) - a0)] = u;
+            }
+            std::vector<char> ero(node.size(), 0);
+            for (int k = 0; k + 1 < P.n; ++ k) {
+                // layer k is this top's own at a node from kmin up to below kmax (above that a later top prints it)
+                auto own_k = [k](const Cell &c) { return c.kmin <= k && k < c.kmax; };
+                auto out_k = [&](int x, int y) { // not a cell of this top that clears layer k (off the top counts too)
+                    if (x < 0 || y < 0 || x >= bw || y >= bh) return true;
+                    const int u = node[size_t(y) * bw + x];
+                    return u < 0 || ! own_k(G.cells[u]);
+                };
+                bool any_in = false;
+                for (int y = 0; y < bh; ++ y)
+                    for (int x = 0; x < bw; ++ x) {
+                        const int u = node[size_t(y) * bw + x];
+                        char e = u >= 0 && own_k(G.cells[u]);
+                        any_in |= e != 0;
+                        for (int dy = -r; e && dy <= r; ++ dy)
+                            for (int dx = -r; dx <= r; ++ dx)
+                                if (dx * dx + dy * dy <= r * r && out_k(x + dx, y + dy)) { e = 0; break; }
+                        ero[size_t(y) * bw + x] = e;
+                    }
+                if (! any_in) continue;
+                // keep: the opening (eroded, grown back).
+                std::vector<char> keep(node.size(), 0);
+                for (int y = 0; y < bh; ++ y)
+                    for (int x = 0; x < bw; ++ x) {
+                        const int u = node[size_t(y) * bw + x];
+                        if (u < 0 || ! own_k(G.cells[u])) continue;
+                        bool kept = false;
+                        for (int dy = -r; ! kept && dy <= r; ++ dy)
+                            for (int dx = -r; dx <= r; ++ dx) {
+                                const int xx = x + dx, yy = y + dy;
+                                if (dx * dx + dy * dy <= r * r && xx >= 0 && yy >= 0 && xx < bw && yy < bh && ero[size_t(yy) * bw + xx]) { kept = true; break; }
+                            }
+                        keep[size_t(y) * bw + x] = kept;
+                    }
+                // Pieces left under the minimum go too: an island a few beads across printed as crumbs all the same.
+                {
+                    const size_t min_cells = size_t(std::ceil(thin_a / (G.g * G.g)));
+                    std::vector<char> seen(node.size(), 0);
+                    std::vector<int>  comp, stack;
+                    for (size_t s0 = 0; s0 < node.size(); ++ s0) {
+                        if (! keep[s0] || seen[s0]) continue;
+                        comp.clear(); stack.assign(1, int(s0)); seen[s0] = 1;
+                        while (! stack.empty()) {
+                            const int q = stack.back(); stack.pop_back();
+                            comp.push_back(q);
+                            const int qx = q % bw, qy = q / bw;
+                            const int nb[4][2] = { {qx + 1, qy}, {qx - 1, qy}, {qx, qy + 1}, {qx, qy - 1} };
+                            for (const auto &n2 : nb) {
+                                if (n2[0] < 0 || n2[1] < 0 || n2[0] >= bw || n2[1] >= bh) continue;
+                                const size_t w = size_t(n2[1]) * bw + n2[0];
+                                if (keep[w] && ! seen[w]) { seen[w] = 1; stack.push_back(int(w)); }
+                            }
+                        }
+                        if (comp.size() < min_cells)
+                            for (int q : comp) keep[size_t(q)] = 0;
+                    }
+                }
+                for (size_t q = 0; q < node.size(); ++ q) {
+                    const int u = node[q];
+                    // k + 1 <= kmax: on a handed-over node the planar part then rises at most to where the later
+                    // top's first layer there starts.
+                    if (u < 0 || ! own_k(G.cells[u]) || keep[q]) continue;
+                    G.cells[u].kmin = k + 1;
+                    thin_changed.push_back(u);
+                }
+            }
+        }
+        if (! thin_changed.empty()) {
+            sort_remove_duplicates(thin_changed);
+            clearance(&thin_changed);
+            bool worse = false;
+            for (size_t u = 0; u < NN && ! worse; ++ u) {
+                const Cell &c = G.cells[u];
+                worse = c.ok && c.patch >= 0 && c.kmin >= P.n && kmin_before[u] < P.n;
+            }
+            if (worse)
+                for (size_t u = 0; u < NN; ++ u) G.cells[u].kmin = kmin_before[u];
+            if (std::getenv("NPTOP_DEBUG") != nullptr)
+                std::fprintf(stderr, "np thin layers: %zu cells take fewer curved layers%s\n", thin_changed.size(), worse ? " (reverted: a cell failed)" : "");
+        }
+    }
+    if (const char *kp = std::getenv("NPTOP_DEBUG_KMIN")) {
+        // One line per curved node: x y s kmin patch cov_of (slice frame, mm).
+        if (FILE *f = std::fopen(kp, "w")) {
+            for (size_t u = 0; u < NN; ++ u) {
+                const Cell &c = G.cells[u];
+                if (c.ok && c.patch >= 0)
+                    std::fprintf(f, "%.3f %.3f %.3f %d %d %d\n", G.cx(G.ci(c)), G.cy(G.cj(c)), c.s, c.kmin, c.patch, cov_of[u]);
+            }
+            std::fclose(f);
+        }
+    }
     for (Cell &c : G.cells) {
         c.kclip = c.kmin;
         if (! c.ok)
@@ -2044,10 +2169,20 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             for (int k = 0; k < P.n; ++ k) sv[k] = strip(k);
             const ExPolygons &all = sv[P.n - 1];
             for (int k = 0; k < P.n; ++ k) {
-                const ExPolygons &sk = sv[k];
+                ExPolygons sk = sv[k];
+                // UNLAYERED_MOD: a strip piece under 2 mm2 that touches none of this top's own layer k printed as a
+                // crumb of a curved layer by itself (Benchy's bow rim, at the ends of a band). Nobody prints that layer
+                // there: the earlier top still hands it over, and the layer above covers the dot.
+                if (k + 1 < P.n && ! sk.empty()) {
+                    const ExPolygons &own = pb.layer_footprint[k];
+                    sk.erase(std::remove_if(sk.begin(), sk.end(), [&](const ExPolygon &e) {
+                        return std::abs(e.area()) < scale_(1.) * scale_(1.) * 2. &&
+                               (own.empty() || intersection_ex(ExPolygons{ e }, offset_ex(own, float(scale_(0.05)))).empty());
+                    }), sk.end());
+                }
                 if (! sk.empty())
                     pb.layer_footprint[k] = union_ex(pb.layer_footprint[k], sk);
-                pb.handoff[k] = diff_ex(all, sk); // the earlier top prints layer k there
+                pb.handoff[k] = diff_ex(all, sv[k]); // the earlier top prints layer k there
             }
             pb.footprint = pb.layer_footprint[P.n - 1];
             pb.outer     = union_ex(pb.outer, all);
