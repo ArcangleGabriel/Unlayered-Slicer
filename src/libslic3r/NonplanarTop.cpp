@@ -3369,21 +3369,34 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         const ExPolygons fpz = offset_ex(union_ex(p.fp0, p.footprint), float(scale_(0.5 * G.g)));
         const auto any_cell = [](const Cell &) { return true; };
         std::vector<std::pair<int, ExPolygons>> pieces, pieces_under;
-        ExPolygons D;
+        std::vector<std::pair<double, ExPolygons>> early; // (print_z, area) of what the trip prints, from the top down
         double area_fp = 0, area_wall = 0;
+        // UNLAYERED_MOD: the trip takes infill only: the wall loops of a layer stay whole and print with their layer. Taken
+        // along (the deck's edge overlapping the hull wall by a hair, and everything within the tip's reach of that a layer
+        // down), Benchy's hull walls were printed in two parts at two times, a mark around the whole layer. A wall joins the
+        // trip only if the head could not print it afterwards: the finished top, or what the trip printed above it, standing
+        // more than a layer over it within reach (the step the rest of the clearance allows too).
+        const double allow_side = P.h + 0.05;
+        const int    n_loops    = P.region != nullptr ? std::max(1, P.region->wall_loops.value) : 2;
+        const double wall_band  = n_loops * 1.1 * (P.tip_r / 1.25) + 0.1; // wall loops, about a nozzle and a tenth each
         for (int l = std::min(p.cut_host, int(layers.size()) - 1); l > p.host; -- l) {
             const double pz = layers[l]->print_z;
             const ExPolygons left = diff_ex(layers[l]->lslices, cut[l]);
-            const ExPolygons under = intersection_ex(left, fpz);
+            const ExPolygons inner_l = offset_ex(layers[l]->lslices, -float(scale_(wall_band)));
+            const ExPolygons under = intersection_ex(intersection_ex(left, fpz), inner_l);
             const std::function<float(const Cell &)> fv = [&](const Cell &c) {
                 return F[c.col] <= kHoldNone ? -float(pz) - 10.f : std::max(-F[c.col], -float(pz) - 10.f);
             };
-            const ExPolygons hit = cells_to_expolygons_smooth(G, any_cell, 0, 0, -1, -1, &fv, float(-(pz + hold_allow_top)));
-            ExPolygons need = intersection_ex(diff_ex(left, fpz), hit);
+            const ExPolygons hit = cells_to_expolygons_smooth(G, any_cell, 0, 0, -1, -1, &fv, float(-(pz + allow_side)));
+            ExPolygons need = intersection_ex(left, hit);
+            // what the trip printed above, standing more than a layer over this one, within the tip and the cone's reach
+            for (const auto &[ez, ea] : early)
+                if (ez - pz > allow_side + 1e-6)
+                    append(need, intersection_ex(offset_ex(ea, float(scale_(P.tip_r + (ez - pz) / hold_tan_eff))), left));
+            need = diff_ex(union_ex(need), inner_l); // (infill in the way is under the top anyway, or prints normally)
             // a wall in the way goes across its whole thickness
-            if (! need.empty()) need = intersection_ex(offset_ex(need, float(scale_(1.5))), left);
+            if (! need.empty()) need = intersection_ex(diff_ex(offset_ex(need, float(scale_(1.5))), inner_l), left);
             ExPolygons E = union_ex(under, need);
-            if (! D.empty()) E = union_ex(E, intersection_ex(offset_ex(D, float(scale_(P.tip_r))), left));
             E = opening_ex(E, float(scale_(0.1)));
             E.erase(std::remove_if(E.begin(), E.end(), [](const ExPolygon &e) { return std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR < 0.3; }), E.end());
             for (const ExPolygon &e : intersection_ex(E, fpz)) area_fp += std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR;
@@ -3398,7 +3411,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 } else
                     pieces_under.emplace_back(l, E);
             }
-            D = offset_ex(union_ex(D, E), float(scale_(P.h / hold_tan_eff)));
+            if (! E.empty()) early.emplace_back(pz, E);
         }
         std::reverse(pieces.begin(), pieces.end());
         std::reverse(pieces_under.begin(), pieces_under.end());
