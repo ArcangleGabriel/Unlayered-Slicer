@@ -20,6 +20,7 @@
 #include "NonplanarTop.hpp"
 #include "NonplanarTopSlice.hpp"
 
+#include "AABBTreeLines.hpp"
 #include "ClipperUtils.hpp"
 #include "Exception.hpp"
 #include "ExtrusionEntity.hpp"
@@ -43,6 +44,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 
 #include <algorithm>
 #include <array>
@@ -236,6 +238,75 @@ ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const 
         }
     }
     return union_ex(rects);
+}
+
+// UNLAYERED_MOD: smooth the edges this file made, keep the model's. Every edge a top cuts into a planar layer (the cut under
+// it, a held island's edge) is pieced together on the analysis grid and from sections at several heights: under a ramp
+// each band of curved layers cuts the planar layers at its own height, so where a slanted face of the model crosses from
+// one band to the next the edge jumps sideways (0.3-1 mm on Benchy's deck front), and the walls trace each jump. Here
+// the outline is resampled every 0.1 mm and each point that is not on a `fixed` edge (the layer's own slice, an area
+// printed separately) is moved to the Gaussian average (sigma, along the outline) of its neighbours; points on a fixed
+// edge stay, so the smoothed edge still meets them. A staircase becomes the line through it; a corner of the cut is
+// rounded by about sigma (0.9 mm: the deck front's jumps are up to 1 mm apart).
+static ExPolygons smooth_free_edges(const ExPolygons &area, const AABBTreeLines::LinesDistancer<Line> &fixed, double sigma)
+{
+    if (sigma <= 0 || area.empty()) return area;
+    const double step = 0.1, tol = 0.03;
+    const int    W    = std::max(1, int(std::ceil(3. * sigma / step)));
+    std::vector<double> w(size_t(2 * W + 1));
+    for (int d = -W; d <= W; ++ d) w[size_t(d + W)] = std::exp(-0.5 * sqr(d * step / sigma));
+    auto run = [&](const Polygon &poly) {
+        // resample
+        Points pts;
+        const size_t n = poly.points.size();
+        for (size_t i = 0; i < n; ++ i) {
+            const Vec2d a = unscaled(poly.points[i]), b = unscaled(poly.points[(i + 1) % n]);
+            const double len = (b - a).norm();
+            const int    k   = std::max(1, int(std::ceil(len / step)));
+            for (int j = 0; j < k; ++ j) pts.push_back(Point::new_scale(a + (b - a) * (double(j) / k)));
+        }
+        const size_t m = pts.size();
+        if (m < 3) return poly;
+        std::vector<char> fx(m);
+        bool any_free = false;
+        for (size_t i = 0; i < m; ++ i) {
+            fx[i] = fixed.distance_from_lines<false>(pts[i]) < scale_(tol);
+            any_free |= ! fx[i];
+        }
+        if (! any_free) return poly;
+        // a window longer than the loop would wrap onto itself
+        const int Wl = std::min(W, int(m / 2) - 1);
+        if (Wl < 1) return poly;
+        auto blur = [&](const std::vector<Vec2d> &in) {
+            std::vector<Vec2d> o(m);
+            for (size_t i = 0; i < m; ++ i) {
+                if (fx[i]) { o[i] = in[i]; continue; }
+                Vec2d acc = Vec2d::Zero(); double ws = 0;
+                for (int d = -Wl; d <= Wl; ++ d) {
+                    acc += w[size_t(d + W)] * in[(i + 2 * m + size_t(d)) % m];
+                    ws  += w[size_t(d + W)];
+                }
+                o[i] = acc / ws;
+            }
+            return o;
+        };
+        // 2 G - G*G: a Gaussian alone pulls a curve in by about sigma^2 / 2r (0.15 mm on Benchy's chimney, whose ring
+        // then had no room for its inner loops); this keeps curves where they are and still flattens a staircase
+        std::vector<Vec2d> p0(m);
+        for (size_t i = 0; i < m; ++ i) p0[i] = pts[i].cast<double>();
+        const std::vector<Vec2d> g1 = blur(p0), g2 = blur(g1);
+        Polygon out;
+        out.points.reserve(m);
+        for (size_t i = 0; i < m; ++ i) out.points.emplace_back((fx[i] ? p0[i] : Vec2d(2. * g1[i] - g2[i])).cast<coord_t>());
+        out.douglas_peucker(scale_(0.005));
+        return out;
+    };
+    Polygons pp;
+    for (const ExPolygon &e : area) {
+        pp.push_back(run(e.contour));
+        for (const Polygon &h : e.holes) pp.push_back(run(h));
+    }
+    return union_ex(pp);
 }
 
 // UNLAYERED_MOD: rebuild a sharp corner the grid blunted. A top's outline is traced from surface samples 0.25 mm apart, so
@@ -1435,6 +1506,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // A held layer prints beside finished curved tops: the nozzle may not touch them (the shell's own h + 0.05 brush of a
     // planar stair corner dragged held walls 0.25 mm through tt_5's finished top).
     const double hold_allow_top = 0.05;
+    // NPTOP_EDGE_SIGMA=<mm>: smoothing of the edges cut into planar layers (smooth_free_edges); 0 = off
+    const double edge_sigma = std::getenv("NPTOP_EDGE_SIGMA") != nullptr ? std::atof(std::getenv("NPTOP_EDGE_SIGMA")) : 0.9;
     // The candidates of the last find_held_islands (layer, columns), in layer order: what of them is not held prints normally.
     std::vector<std::pair<int, std::vector<int>>> hold_cands;
     // A held island goes down after its top's shell, beside everything printed normally up to the host, the candidates'
@@ -1546,10 +1619,18 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             const double sz = layers[l]->slice_z, pz = layers[l]->print_z;
             // (only surfaces within the max height over the layer: a chimney's rim far above is the chimney's, not a top's)
             const double reach_up = P.max_height;
-            const ExPolygons topmat = cells_to_expolygons(G, [sz, reach_up](const Cell &c) {
-                return (c.ok && c.patch >= 0) || ((c.why == 6 || c.why == 7 || c.why == 8) && c.hit) ?
-                    double(c.s) >= sz - 1e-6 && double(c.s) <= sz + reach_up && double(c.bot) < sz : false;
-            });
+            // UNLAYERED_MOD: traced at sub-cell resolution: as square cells, every held piece and the rest of the layer
+            // beside it were cut along a 0.25 mm staircase, and both walled it (a zigzag on each layer under Benchy's
+            // decks with nonplanar_hold_back on, none with it off)
+            // The edge where a sloped top crosses the layer is the surface's own iso-line s = slice z, interpolated
+            // between columns (the column mask "s >= z" steps 0.5-1 mm across a gentle slope).
+            const auto surf = [sz, reach_up](const Cell &c) {
+                return ((c.ok && c.patch >= 0) || ((c.why == 6 || c.why == 7 || c.why == 8) && c.hit)) &&
+                    double(c.s) <= sz + reach_up && double(c.bot) < sz;
+            };
+            const std::function<float(const Cell &)> below = [sz](const Cell &c) { return float(sz) - c.s; };
+            const ExPolygons topmat = intersection_ex(cells_to_expolygons_smooth(G, surf),
+                                                      cells_to_expolygons_smooth(G, surf, 0, 0, -1, -1, &below, 1e-6f));
             const ExPolygons pieces = topmat.empty() ? layers[l]->lslices : diff_ex(layers[l]->lslices, topmat);
             if (const char *pr = std::getenv("NPTOP_DEBUG_HOLD_L")) {
                 // "layer,x,y": which slice / top-material / piece holds the point
@@ -2288,7 +2369,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (! tris.empty()) {
                 // A micron's closing fuses the shared edges of neighbouring facets.
                 const ExPolygons top_proj = closing_ex(tris, 1000.f);
-                const ExPolygons zone     = offset_ex(cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }),
+                const ExPolygons zone     = offset_ex(cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }),
                                                       float(scale_(2. * G.g)));
                 real = intersection_ex(intersection_ex(zone, top_proj), clip_ol);
                 // Grow the cells out to the top's true edge, never into the parts of the projection this top does not own.
@@ -3178,7 +3259,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             // Pinholes in the top's cells (a column or two that failed the slope test, Benchy's bow deck) take the zone
             // around them: as part of no zone they fell to kclip 0, were cut a full T deep and every planar layer under
             // the ramp walled each one (a speckle of squares and loops).
-            ExPolygons pcells_r = cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch == pid; });
+            // UNLAYERED_MOD: the cut under a top is traced at sub-cell resolution like the tops themselves: the square
+            // raster put a 0.25-1 mm staircase into the planar walls along it, on every layer under a top
+            ExPolygons pcells_r = cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; });
             for (ExPolygon &e : pcells_r)
                 e.holes.erase(std::remove_if(e.holes.begin(), e.holes.end(), [](const Polygon &h) { return std::abs(h.area()) < scale_(1.) * scale_(1.) * 1.; }),
                               e.holes.end());
@@ -3218,7 +3301,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             ExPolygons rest = intersection_ex(diff_ex(fp_plus, ramp), patch_cover[pid]);
             for (size_t q = kvals.size(); q -- > 0 && ! rest.empty();) {
                 const int        kq   = kvals[q];
-                const ExPolygons part = intersection_ex(rest, offset_ex(cells_to_expolygons(G, [pid, kq](const Cell &c) { return c.ok && c.patch == pid && c.kclip == kq; }),
+                const ExPolygons part = intersection_ex(rest, offset_ex(cells_to_expolygons_smooth(G, [pid, kq](const Cell &c) { return c.ok && c.patch == pid && c.kclip == kq; }),
                                                                         float(scale_(3. * G.g))));
                 if (part.empty()) continue;
                 zone[q] = union_ex(zone[q], part);
@@ -3241,7 +3324,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // are cut).
         float max_bot = -1e30f;
         for (int u : p.cells) max_bot = std::max(max_bot, G.cells[u].bot);
-        const ExPolygons pcells = cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch == pid; });
+        const ExPolygons pcells = cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; });
         int excl_layer = -1;
         ExPolygons excl;
         for (size_t w = 0; w < want.size(); ++ w) {
@@ -3252,7 +3335,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 if (excl_layer != l) {
                     excl_layer = l;
                     const double sz = layers[l]->slice_z;
-                    const ExPolygons hollow = cells_to_expolygons(G, [pid, sz](const Cell &cc) { return cc.ok && cc.patch == pid && double(cc.bot) > sz - 1e-6; });
+                    const ExPolygons hollow = cells_to_expolygons_smooth(G, [pid, sz](const Cell &cc) { return cc.ok && cc.patch == pid && double(cc.bot) > sz - 1e-6; });
                     excl.clear();
                     if (! hollow.empty()) {
                         excl = diff_ex(offset_ex(hollow, float(scale_(1.5 * G.g))), diff_ex(pcells, hollow));
@@ -3290,6 +3373,203 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         for (int pid : shell_pid) has_shell[size_t(pid)] = 1;
         held_islands.erase(std::remove_if(held_islands.begin(), held_islands.end(), [&](const HeldIsland &h) { return ! has_shell[size_t(h.pid)]; }),
                            held_islands.end());
+        // UNLAYERED_MOD: the held islands were cut on the analysis grid, before the tops had outlines: along a top they
+        // followed the edge of its columns, which steps by whole cells where two tops meet or a top's cells end (0.5-1 mm
+        // notches), and both the island and the rest of its layer were walled along that edge: a zigzag on every held
+        // layer. Now that the tops have their smoothed footprints, each island's edge along a top is moved onto the
+        // footprint: what lies under a top whose surface is above the layer leaves the island (it never was the island's:
+        // the shell covers it), and the strip of the island's own columns between their raster edge and the footprint
+        // joins it (from the planar rest it would be a sliver walled on both sides). Both by the same rule on every
+        // layer, so what leaves an island leaves the ones under it too (a surface above a layer is above the ones under it).
+        // NPTOP_NO_HOLD_SNAP=1: the grid edges as before.
+        if (! held_islands.empty() && std::getenv("NPTOP_NO_HOLD_SNAP") == nullptr) {
+            std::map<int, std::vector<size_t>> by_l;
+            for (size_t i = 0; i < held_islands.size(); ++ i) by_l[held_islands[i].layer].push_back(i);
+            std::vector<HeldIsland> snapped;
+            const auto hit_any = [](const Cell &c) { return c.hit; };
+            for (const auto &[l, ids] : by_l) {
+                const double sz = layers[l]->slice_z;
+                const std::function<float(const Cell &)> below = [sz](const Cell &c) { return float(sz) - c.s; };
+                const ExPolygons above = cells_to_expolygons_smooth(G, hit_any, 0, 0, -1, -1, &below, 1e-6f);
+                ExPolygons tops;
+                for (const Patch &p : patches)
+                    if (! p.outer.empty() && p.smin <= sz + P.max_height && p.smax >= sz)
+                        append(tops, intersection_ex(union_ex(p.outer, p.fp0), above));
+                tops = union_ex(tops);
+                ExPolygons held_l;
+                for (size_t i : ids) held_l.push_back(held_islands[i].area);
+                const ExPolygons free_l = diff_ex(diff_ex(layers[l]->lslices, cut[l]), tops);
+                const double grow = 3. * G.g;
+                for (size_t i : ids) {
+                    const HeldIsland &h = held_islands[i];
+                    ExPolygons others;
+                    for (size_t k : ids) if (k != i) others.push_back(held_islands[k].area);
+                    // grown only into its own columns' strip: within reach of its edge, not where another island is
+                    ExPolygons a = union_ex(diff_ex(ExPolygons{ h.area }, tops),
+                                            diff_ex(intersection_ex(offset_ex(h.area, float(scale_(grow))), free_l), others));
+                    a = opening_ex(a, float(scale_(0.05)));
+                    for (ExPolygon &e : a) {
+                        if (std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR < 0.3) continue;
+                        if (intersection_ex(ExPolygons{ e }, ExPolygons{ h.area }).empty()) continue;
+                        snapped.push_back({ h.pid, h.layer, std::move(e), h.cols, h.host_ref });
+                    }
+                }
+            }
+            held_islands = std::move(snapped);
+        }
+        // UNLAYERED_MOD: a held island is its whole slice island. The search cut its pieces from the slice along material
+        // under a top (so a feature could be held apart from the top it touches); where that material is a planar top
+        // in the middle of a wall (Benchy's hull rim, flat on top just over the bow deck's layer), the wall was held on
+        // both sides of it and printed in its layer in between: an island printed in parts at two times, each walled
+        // along the cut, a seam across the outside wall. Here each held island takes the rest of its slice island
+        // (less what the curved tops cover there: under a shell the seam is inside, and the shell takes over), if that
+        // is safe to print after the shells: not under material printed in its layer above it (it would float), and out
+        // of reach of the shells' surfaces and of material printed in a layer higher (the tip and the cone, as the search
+        // tests). Where it is not, the island is printed whole in its layer, and so is every held island under it in its
+        // column. Either way no island is printed in parts. NPTOP_HOLD_SPLIT=1: the islands as the search found them.
+        if (! held_islands.empty() && std::getenv("NPTOP_HOLD_SPLIT") == nullptr) {
+            const auto area_of = [](const ExPolygons &ee) { double a = 0; for (const ExPolygon &e : ee) a += std::abs(e.area()); return a * SCALING_FACTOR * SCALING_FACTOR; };
+            const double tol = 0.1; // mm2
+            // what the tops whose shells are printed by then (host up to `host`) cover at a layer: their outlines where the
+            // surface is above it (a later top's material is not covered yet: it is the island's like any other)
+            std::map<int, ExPolygons> tops_cache;
+            const auto tops_at = [&](int l, int host) -> const ExPolygons & {
+                const int key = l * 4096 + host;
+                auto it = tops_cache.find(key);
+                if (it != tops_cache.end()) return it->second;
+                const double sz = layers[l]->slice_z;
+                const std::function<float(const Cell &)> below = [sz](const Cell &c) { return float(sz) - c.s; };
+                const ExPolygons above = cells_to_expolygons_smooth(G, [](const Cell &c) { return c.hit; }, 0, 0, -1, -1, &below, 1e-6f);
+                ExPolygons t;
+                for (const Patch &p : patches)
+                    if (! p.outer.empty() && p.smax >= sz && p.host <= host) append(t, intersection_ex(union_ex(p.outer, p.fp0), above));
+                return tops_cache[key] = union_ex(t);
+            };
+            // the shells' surfaces spread up the cone, per host (shells printed before that host's held islands)
+            std::map<int, ExPolygons> shell_hit_cache; // key: layer * 4096 + host
+            const auto shell_hit = [&](int l, int host) -> const ExPolygons & {
+                const int key = l * 4096 + host;
+                auto it = shell_hit_cache.find(key);
+                if (it != shell_hit_cache.end()) return it->second;
+                std::vector<float> sh(size_t(G.ncols()), kHoldNone);
+                for (const Patch &p : patches)
+                    if (p.host <= host)
+                        for (int u : p.cells) { const Cell &c = G.cells[u]; if (c.ok && c.patch == int(&p - patches.data())) sh[c.col] = std::max(sh[c.col], c.s); }
+                const std::vector<float> F  = hold_spread(sh);
+                const double             pz = layers[l]->print_z;
+                const std::function<float(const Cell &)> fv = [&](const Cell &c) {
+                    return F[c.col] <= kHoldNone ? -float(pz) - 10.f : std::max(-F[c.col], -float(pz) - 10.f);
+                };
+                return shell_hit_cache[key] = cells_to_expolygons_smooth(G, [](const Cell &) { return true; }, 0, 0, -1, -1, &fv, float(-(pz + hold_allow_top)));
+            };
+            for (int iter = 0, changed = 1; changed && iter < 1000; ++ iter) {
+                changed = 0;
+                std::map<int, ExPolygons> held_at;
+                for (const HeldIsland &h : held_islands) held_at[h.layer].push_back(h.area);
+                const auto normal_at = [&](int l, int host) {
+                    auto it = held_at.find(l);
+                    return diff_ex(diff_ex(diff_ex(layers[l]->lslices, cut[l]), tops_at(l, host)), it == held_at.end() ? ExPolygons() : it->second);
+                };
+                // from the top down: an island's column above is settled first
+                std::vector<size_t> order(held_islands.size());
+                for (size_t i = 0; i < order.size(); ++ i) order[i] = i;
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return held_islands[a].layer > held_islands[b].layer; });
+                for (size_t i : order) {
+                    HeldIsland &h = held_islands[i];
+                    const int l = h.layer, host = patches[h.pid].host;
+                    ExPolygons island;
+                    for (const ExPolygon &e : layers[l]->lslices)
+                        if (! intersection_ex(ExPolygons{ e }, ExPolygons{ h.area }).empty()) island.push_back(e);
+                    const ExPolygons rest_all = intersection_ex(normal_at(l, host), island);
+                    ExPolygons rest = opening_ex(rest_all, float(scale_(0.05)));
+                    rest.erase(std::remove_if(rest.begin(), rest.end(), [&](const ExPolygon &e) { return std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR <= tol; }), rest.end());
+                    // (held under material its layer above prints first: it would float)
+                    const bool floats = l < host && l + 1 < int(layers.size()) && area_of(intersection_ex(ExPolygons{ h.area }, normal_at(l + 1, host))) > tol;
+                    if (area_of(rest) <= tol && ! floats) {
+                        // specks left inside or against it (too small to test or to print alone) join it: as holes in it they
+                        // were walled all around
+                        ExPolygons specks;
+                        for (const ExPolygon &e : rest_all)
+                            if (! intersection_ex(offset_ex(ExPolygons{ e }, float(scale_(0.05))), ExPolygons{ h.area }).empty()) specks.push_back(e);
+                        if (specks.empty()) continue;
+                        ExPolygons whole = union_ex(offset_ex(union_ex(ExPolygons{ h.area }, specks), float(scale_(0.01))));
+                        whole = intersection_ex(whole, island);
+                        std::sort(whole.begin(), whole.end(), [](const ExPolygon &a, const ExPolygon &b) { return std::abs(a.area()) > std::abs(b.area()); });
+                        if (whole.empty() || std::abs(whole.front().area()) <= std::abs(h.area.area()) + 1.) continue;
+                        h.area  = whole.front();
+                        changed = 1;
+                        break;
+                    }
+                    bool safe = ! floats;
+                    const char *why = floats ? "under its layer above" : "";
+                    const double pz = layers[l]->print_z;
+                    if (l < host && l + 1 < int(layers.size()) && area_of(intersection_ex(rest, normal_at(l + 1, host))) > tol) { safe = false; why = "under its layer above"; }
+                    if (safe && area_of(intersection_ex(rest, shell_hit(l, host))) > tol) { safe = false; why = "within reach of a shell"; }
+                    for (int l2 = l + 1; safe && l2 <= host && l2 < int(layers.size()); ++ l2) {
+                        const double dz = layers[l2]->print_z - pz;
+                        if (dz <= hold_allow_top) continue;
+                        if (area_of(intersection_ex(rest, offset_ex(normal_at(l2, host), float(scale_(P.tip_r + dz / hold_tan_eff))))) > tol) { safe = false; why = "within reach of a higher layer"; }
+                    }
+                    if (std::getenv("NPTOP_DEBUG") != nullptr) {
+                        const BoundingBox b = get_extents(rest);
+                        std::fprintf(stderr, "np hold: layer %d island rest %.1f mm2 (%.1f,%.1f)-(%.1f,%.1f): %s\n", l, area_of(rest), unscale<double>(b.min.x()),
+                                     unscale<double>(b.min.y()), unscale<double>(b.max.x()), unscale<double>(b.max.y()), safe ? "held with it" : why);
+                    }
+                    if (safe) {
+                        ExPolygons whole = intersection_ex(union_ex(offset_ex(union_ex(ExPolygons{ h.area }, rest_all), float(scale_(0.01)))), island);
+                        // (one island: the largest piece carries it, the others are their own held islands)
+                        std::sort(whole.begin(), whole.end(), [](const ExPolygon &a, const ExPolygon &b) { return std::abs(a.area()) > std::abs(b.area()); });
+                        h.area = whole.front();
+                        for (size_t k = 1; k < whole.size(); ++ k)
+                            if (std::abs(whole[k].area()) * SCALING_FACTOR * SCALING_FACTOR > tol) held_islands.push_back({ h.pid, h.layer, whole[k], h.cols, h.host_ref });
+                    } else {
+                        // the whole island goes back to its layer, every held piece of it
+                        for (HeldIsland &o : held_islands)
+                            if (o.layer == l && ! intersection_ex(ExPolygons{ o.area }, island).empty()) o.layer = -1;
+                    }
+                    changed = 1;
+                    break; // the held set changed: start over
+                }
+                held_islands.erase(std::remove_if(held_islands.begin(), held_islands.end(), [](const HeldIsland &h) { return h.layer < 0; }), held_islands.end());
+            }
+            // Held islands of one layer that touch are one island: printed apart (for two tops, or cut apart by the search)
+            // both were walled along their common edge. It goes down after the later of their tops.
+            std::map<int, std::vector<size_t>> at;
+            for (size_t i = 0; i < held_islands.size(); ++ i) at[held_islands[i].layer].push_back(i);
+            std::vector<HeldIsland> merged;
+            for (const auto &[l, ids] : at) {
+                ExPolygons all;
+                for (size_t i : ids) all.push_back(held_islands[i].area);
+                for (ExPolygon &e : union_ex(offset_ex(all, float(scale_(0.01))))) {
+                    int best = -1;
+                    std::vector<int> cols;
+                    for (size_t i : ids) {
+                        const HeldIsland &h = held_islands[i];
+                        if (intersection_ex(ExPolygons{ h.area }, ExPolygons{ e }).empty()) continue;
+                        if (best < 0 || h.host_ref > held_islands[size_t(best)].host_ref) best = int(i);
+                        append(cols, h.cols);
+                    }
+                    if (best < 0) continue;
+                    sort_remove_duplicates(cols);
+                    const HeldIsland &hb = held_islands[size_t(best)];
+                    for (ExPolygon &x : intersection_ex(ExPolygons{ e }, union_ex(all)))
+                        merged.push_back({ hb.pid, l, std::move(x), cols, hb.host_ref });
+                }
+            }
+            held_islands = std::move(merged);
+        }
+        // their edges inside the layer smoothed (the layer's own outline stays)
+        if (edge_sigma > 0) {
+            std::map<int, std::unique_ptr<AABBTreeLines::LinesDistancer<Line>>> fixed_l;
+            std::vector<HeldIsland> sm;
+            for (const HeldIsland &h : held_islands) {
+                auto &fd = fixed_l[h.layer];
+                if (! fd) fd = std::make_unique<AABBTreeLines::LinesDistancer<Line>>(to_lines(layers[h.layer]->lslices));
+                for (ExPolygon &e : intersection_ex(smooth_free_edges(ExPolygons{ h.area }, *fd, edge_sigma), layers[h.layer]->lslices))
+                    if (std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR >= 0.3) sm.push_back({ h.pid, h.layer, std::move(e), h.cols, h.host_ref });
+            }
+            held_islands = std::move(sm);
+        }
         for (const HeldIsland &h : held_islands) {
             append(cut[h.layer], ExPolygons{ h.area });
             // the layer under a held island pauses there: its surface is covered later, so it is not ironed
@@ -3342,7 +3622,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         const ExPolygons reach = offset_ex(union_ex(out.cover), float(scale_(0.75 * nozzle)));
         for (int l = 0; l < int(layers.size()); ++ l) {
             const double pz = layers[l]->print_z;
-            ExPolygons band = cells_to_expolygons(G, [&](const Cell &c) {
+            ExPolygons band = cells_to_expolygons_smooth(G, [&](const Cell &c) {
                 const size_t i = size_t(c.col);
                 // only material printed before that top's shell (its host layer and below)
                 return d_near[i] > 0 && d_near[i] <= R && pz > s_near[i] + stair_tol && l <= patches[p_near[i]].host;
@@ -3422,6 +3702,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                          p.cut_host, p.host, area_fp, area_wall);
     }
     out.cut.assign(layers.size(), ExPolygons());
+    // the slices as the model has them, before the cuts (a held island's fill tells skin from sparse by them)
+    std::vector<ExPolygons> orig_lslices(layers.size());
+    for (size_t l = 0; l < layers.size(); ++ l) orig_lslices[l] = layers[l]->lslices;
     if (std::getenv("NPTOP_PROBE") != nullptr && ! layers.empty()) {
         const BoundingBox b0 = get_extents(layers.front()->lslices);
         std::fprintf(stderr, "np probe: layer 0 bbox %.2f,%.2f .. %.2f,%.2f\n", unscale<double>(b0.min.x()), unscale<double>(b0.min.y()), unscale<double>(b0.max.x()), unscale<double>(b0.max.y()));
@@ -3434,8 +3717,22 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // Hairline cuts and slivers where the footprint edge and the section nearly coincide are dropped:
                 // they would only give walls around nothing.
                 const float      eps = float(scale_(0.05));
-                const ExPolygons c   = opening_ex(union_ex(cut[l]), eps);
+                ExPolygons       c   = opening_ex(union_ex(cut[l]), eps);
                 if (c.empty()) continue;
+                if (edge_sigma > 0) {
+                    // the planar rest's edges along the cut smoothed: the layer's outline and the areas printed on their
+                    // own (held islands, a jump-ahead's side trip) stay as they are
+                    ExPolygons sep;
+                    for (const HeldIsland &h : held_islands) if (h.layer == l) sep.push_back(h.area);
+                    for (const auto &jp : jump_pieces) for (const auto &[jl, ja] : jp) if (jl == l) append(sep, ja);
+                    for (const auto &jp : jump_under)  for (const auto &[jl, ja] : jp) if (jl == l) append(sep, ja);
+                    Lines fl = to_lines(layers[l]->lslices);
+                    append(fl, to_lines(sep));
+                    const AABBTreeLines::LinesDistancer<Line> fd(std::move(fl));
+                    const ExPolygons left = smooth_free_edges(diff_ex(layers[l]->lslices, c), fd, edge_sigma);
+                    c = opening_ex(union_ex(diff_ex(layers[l]->lslices, left), sep), eps);
+                    if (c.empty()) continue;
+                }
                 out.cut[l] = c;
                 if (const char *dp = std::getenv("NPTOP_DEBUG_CUT")) {
                     static std::mutex dmx2;
@@ -3515,6 +3812,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             const double pz = layers[l]->print_z;
             struct HJob { Polyline pl; ExtrusionRole role; const Flow *flow; };
             std::vector<HJob> hj;
+            std::deque<Flow> infill_flow_keep; // (stable addresses for the sparse lines' flow)
             double d = 0.5 * ext_flow.scaled_width();
             for (int li = 0; li < n_loops; ++ li) {
                 if (li == 1) d += 0.5 * (ext_flow.scaled_spacing() + perim_flow.scaled_spacing());
@@ -3531,6 +3829,45 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (pass_i == 0) {
                 const ExPolygons bare = walls ? diff_ex(areas, walled) : areas;
                 if (! bare.empty()) fill_area = union_ex(fill_area, offset_ex(bare, -float(0.5 * solid_flow.scaled_width())));
+            }
+            // UNLAYERED_MOD: a held island is filled as its layer would have been: solid within the shell layers of a top or
+            // a bottom (the model's own slices that many layers up and down), sparse infill inside. All solid, a held
+            // island that is a whole layer's interior (held whole: no seam) would be a solid block.
+            ExPolygons sparse_area;
+            if (pass_i == 1 && ! fill_area.empty()) {
+                const PrintRegionConfig &rc = layerm->region().config();
+                ExPolygons skin;
+                const int top_n = std::max(1, rc.top_shell_layers.value), bot_n = std::max(1, rc.bottom_shell_layers.value);
+                for (int k = 1; k <= top_n; ++ k)
+                    append(skin, l + k < int(layers.size()) ? diff_ex(fill_area, orig_lslices[size_t(l + k)]) : fill_area);
+                for (int k = 1; k <= bot_n; ++ k)
+                    append(skin, l - k >= 0 ? diff_ex(fill_area, orig_lslices[size_t(l - k)]) : fill_area);
+                // (a skin narrower than a few lines is solid all across, as the normal layers do)
+                skin = intersection_ex(offset_ex(union_ex(skin), float(scale_(1.))), fill_area);
+                if (rc.sparse_infill_density.value < 99.99) {
+                    sparse_area = opening_ex(diff_ex(fill_area, skin), float(scale_(0.5)));
+                    fill_area   = diff_ex(fill_area, sparse_area);
+                }
+                if (rc.sparse_infill_density.value > 0.01 && ! sparse_area.empty()) {
+                    const Flow       infill_flow = layerm->flow(frInfill, P.h);
+                    InfillPattern    pat         = rc.sparse_infill_pattern.value;
+                    if (is_octree_infill_pattern(pat) || pat == ipLightning) pat = ipGrid; // (no octree or tree here)
+                    for (const ExPolygon &ex : offset_ex(sparse_area, float(0.15 * infill_flow.scaled_width()))) {
+                        std::unique_ptr<Fill> fl(Fill::new_from_type(pat));
+                        fl->set_bounding_box(object.bounding_box());
+                        fl->layer_id = l;
+                        fl->z        = pz;
+                        fl->spacing  = infill_flow.spacing();
+                        fl->angle    = float(Geometry::deg2rad(rc.infill_direction.value));
+                        FillParams fp;
+                        fp.density = float(rc.sparse_infill_density.value / 100.);
+                        Surface sf(stInternal, ex);
+                        Polylines lines;
+                        try { lines = fl->fill_surface(&sf, fp); } catch (const Slic3r::CriticalException &) { lines.clear(); }
+                        for (Polyline &pl : lines)
+                            hj.push_back({ std::move(pl), erInternalInfill, &infill_flow_keep.emplace_back(infill_flow) });
+                    }
+                }
             }
             for (const ExPolygon &ex : fill_area) {
                 std::unique_ptr<Fill> fl(Fill::new_from_type(ipMonotonic));
