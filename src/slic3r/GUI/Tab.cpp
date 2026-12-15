@@ -3182,6 +3182,8 @@ void TabPrint::build()
         optgroup = page->new_optgroup(L("Nonplanar layers"), L"param_z_contouring");
         optgroup->append_single_option_line("nonplanar_layers");
         optgroup->append_single_option_line("nonplanar_max_angle");
+        optgroup->append_single_option_line("nonplanar_smooth_boundaries");
+        optgroup->append_single_option_line("nonplanar_flex_angle");
         optgroup->append_single_option_line("nonplanar_max_height");
         optgroup->append_single_option_line("nonplanar_layer_count");
         optgroup->append_single_option_line("nonplanar_hold_back");

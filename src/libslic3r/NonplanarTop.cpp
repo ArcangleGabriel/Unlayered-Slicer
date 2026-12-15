@@ -74,6 +74,8 @@ struct Params
     int    n          = 1;    // curved layers
     double T          = 0.2;  // shell depth = n * h
     double max_angle  = 12.;  // effective, degrees
+    double flex_angle = 1.;   // the top's edge may be drawn down to max_angle - flex_angle to run smooth (nonplanar_flex_angle)
+    bool   smooth_bounds = true; // the edge along a contour of the locally smoothed slope (nonplanar_smooth_boundaries)
     double max_height = 5.;
     double env_tan    = 1.;   // tan of the head envelope's smallest side angle (45 deg if unknown)
     double env_reach  = 40.;  // envelope radius, mm
@@ -749,6 +751,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     }
     P.max_angle  = nonplanar_effective_max_angle(rc, pc);
     P.max_height = rc.nonplanar_max_height.value;
+    P.flex_angle = std::clamp(object.config().nonplanar_flex_angle.value, 0., 45.);
+    P.smooth_bounds = object.config().nonplanar_smooth_boundaries.value;
     P.hold_back  = rc.nonplanar_hold_back.value;
     // A nozzle's flat tip is about 2.5 orifice diameters across. (nonplanar_nozzle_tip_diameter and
     // nonplanar_top_surface_tip_lift are kept as options so presets that carry them still load; they do nothing.)
@@ -2040,6 +2044,34 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (G.cells[u].level > 0) { patch_lower[&p - patches.data()] = 1; break; }
 
     // ---- footprints
+    // UNLAYERED_MOD: (nonplanar_smooth_boundaries) the slope of a locally smoothed surface per node: the mean of the nodes of
+    // the same surface (within 0.5 mm in Z) over a 7x7 window (about 1.5 mm), binomial weights. A coarse mesh's facets
+    // step in slope from one to the next, and the raster samples them per cell: the limit traced on the raw slopes zigzags.
+    std::vector<float> slope_sm;
+    if (P.smooth_bounds) {
+        static const float kw7[7] = { 1.f, 6.f, 15.f, 20.f, 15.f, 6.f, 1.f };
+        slope_sm.assign(G.cells.size(), 90.f);
+        for (int j = 0; j < G.ny; ++ j)
+            for (int i = 0; i < G.nx; ++ i)
+                for (int u = G.first(i, j); u < G.last(i, j); ++ u) {
+                    const Cell &c = G.cells[u];
+                    if (! c.hit) continue;
+                    double sw = 0, sv = 0;
+                    for (int dj = -3; dj <= 3; ++ dj)
+                        for (int di = -3; di <= 3; ++ di) {
+                            if (! G.inside(i + di, j + dj)) continue;
+                            int best = -1;
+                            float bd = 0.5f;
+                            for (int v = G.first(i + di, j + dj); v < G.last(i + di, j + dj); ++ v)
+                                if (G.cells[v].hit && std::abs(G.cells[v].s - c.s) < bd) { bd = std::abs(G.cells[v].s - c.s); best = v; }
+                            if (best < 0) continue;
+                            const double w = double(kw7[di + 3]) * kw7[dj + 3];
+                            sw += w;
+                            sv += w * G.cells[best].slope;
+                        }
+                    slope_sm[u] = sw > 0 ? float(sv / sw) : c.slope;
+                }
+    }
     std::vector<double> slice_zs;
     for (const Layer *l : layers) slice_zs.push_back(l->slice_z);
     for (Patch &p : patches) {
@@ -2070,6 +2102,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // than the top where the side flares out (a bow): the footprint stopped 0.25 mm short of the rim there, and the
         // planar top under the gap showed 0.2-0.4 mm low.
         ExPolygons outline;
+        ExPolygons allow_ok; // where the slope is within max_angle (within the slices): a notch may be filled there
+        ExPolygons core_ok;  // where it is within max_angle - flex_angle: the smoothing may not leave that planar
         {
             std::vector<int> lay(G.cells.size(), -1);
             std::vector<int> used;
@@ -2106,7 +2140,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 pbb.merge(Point::new_scale(G.cx(G.ci(c)), G.cy(G.cj(c))));
             }
             pbb.offset(coord_t(scale_(3. * G.g)));
-            Polygons tris;
+            Polygons tris, tris_allow, tris_core;
             for (const auto &f : its.indices) {
                 const Vec3f &a = its.vertices[f(0)], &b = its.vertices[f(1)], &c = its.vertices[f(2)];
                 const Vec3d  n = (b - a).cross(c - a).cast<double>();
@@ -2122,7 +2156,24 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 const BoundingBox tb = get_extents(t);
                 if (! pbb.overlap(tb) || t.area() <= 0.)
                     continue;
+                if (! P.smooth_bounds) {
+                    const double sl = slope_deg(n, P.up);
+                    if (sl <= P.max_angle) tris_allow.push_back(t);
+                    if (sl <= P.max_angle - P.flex_angle) tris_core.push_back(t);
+                }
                 tris.emplace_back(std::move(t));
+            }
+            if (P.smooth_bounds) {
+                // the contours of the smoothed slope, among the nodes at this top's height
+                const double lo = p.smin - 1., hi = p.smax + 1.;
+                const auto near_top = [lo, hi](const Cell &c) { return c.hit && c.s >= lo && c.s <= hi; };
+                const std::function<float(const Cell &)> sv = [&slope_sm, &G](const Cell &c) { return slope_sm[size_t(&c - G.cells.data())]; };
+                allow_ok = intersection_ex(cells_to_expolygons_smooth(G, near_top, 0, 0, -1, -1, &sv, float(P.max_angle)), clip_ol);
+                core_ok  = P.flex_angle > 0. ?
+                    intersection_ex(cells_to_expolygons_smooth(G, near_top, 0, 0, -1, -1, &sv, float(P.max_angle - P.flex_angle)), clip_ol) : allow_ok;
+            } else {
+                if (! tris_allow.empty()) allow_ok = intersection_ex(closing_ex(tris_allow, 1000.f), clip_ol);
+                core_ok = P.flex_angle > 0. ? (tris_core.empty() ? ExPolygons() : intersection_ex(closing_ex(tris_core, 1000.f), clip_ol)) : allow_ok;
             }
             if (! tris.empty()) {
                 // A micron's closing fuses the shared edges of neighbouring facets.
@@ -2150,6 +2201,28 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             const ExPolygons others = cells_to_expolygons_smooth(G, [pid, lo, hi](const Cell &c) { return c.ok && c.patch >= 0 && c.patch != pid && c.s >= lo && c.s <= hi; });
             if (! others.empty())
                 p.footprint = diff_ex(p.footprint, others);
+            // UNLAYERED_MOD: the edge between the curved top and the planar layers as one smooth line (nonplanar_flex_angle,
+            // nonplanar_smooth_boundaries). The cells are a 0.25 mm raster with its defects: a pinhole where one facet was a
+            // touch too steep, a notch where a few columns fell to a speck of a top too small to keep, a spur along a
+            // staircase. Every wall loop around the top and every planar wall against it traced them (Benchy's bow deck:
+            // notches 0.5-1 mm deep along the hull, a solid infill squiggle at its tip). Closed at a bead and a half where
+            // the slope is within the max angle (never another top's cells nor a cell the head cannot reach), then opened
+            // at about a bead, but only where the slope is over max - flex: what is gentler stays curved. The edge is never
+            // steeper than the max angle. The curved paths take their Z from the mesh, so a filled notch prints on the real
+            // surface. NPTOP_FP_CLOSE / NPTOP_FP_OPEN (mm) override the radii.
+            const double r_close = std::getenv("NPTOP_FP_CLOSE") ? std::atof(std::getenv("NPTOP_FP_CLOSE")) : 0.75;
+            const double r_open  = std::getenv("NPTOP_FP_OPEN") ? std::atof(std::getenv("NPTOP_FP_OPEN")) : 0.5;
+            if ((P.smooth_bounds || P.flex_angle > 0.) && ! allow_ok.empty()) {
+                const ExPolygons blocked = union_ex(others, cells_to_expolygons_smooth(G, [](const Cell &c) { return c.why == 7; }));
+                ExPolygons fp = p.footprint;
+                if (r_close > 0.)
+                    fp = union_ex(fp, diff_ex(intersection_ex(closing_ex(fp, float(scale_(r_close))), allow_ok), blocked));
+                if (r_open > 0.)
+                    fp = union_ex(opening_ex(fp, float(scale_(r_open))), intersection_ex(fp, core_ok));
+                fp = smooth(fp);
+                // (a top too thin to survive the opening keeps its own outline)
+                if (! fp.empty()) p.footprint = std::move(fp);
+            }
         }
         p.layer_footprint.assign(P.n, ExPolygons());
         for (int k = 0; k < P.n; ++ k) {

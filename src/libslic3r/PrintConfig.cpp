@@ -5765,6 +5765,30 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comSimple;
     def->set_default_value(new ConfigOptionFloat(12));
 
+    // UNLAYERED_MOD: nonplanar layers -- boundary flex
+    def = this->add("nonplanar_flex_angle", coFloat);
+    def->label    = L("Boundary flex angle");
+    def->category = L("Quality");
+    def->tooltip  = L("How much gentler than the maximum nonplanar angle the edge between a curved top and the "
+                      "planar layers may be drawn, so that it runs as one smooth line. The edge is never steeper "
+                      "than the maximum angle; where that would leave it jagged, surface down to (maximum angle - "
+                      "flex angle) may be left planar instead. 0 = the edge follows the maximum angle exactly.");
+    def->sidetext = u8"°";	// degrees, don't need translation
+    def->min      = 0;
+    def->max      = 10;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(1));
+
+    def = this->add("nonplanar_smooth_boundaries", coBool);
+    def->label    = L("Smooth nonplanar boundaries");
+    def->category = L("Quality");
+    def->tooltip  = L("Measure the slope on a locally smoothed surface and trace the edge between a curved top and "
+                      "the planar layers as a contour line of it, instead of following each facet of the model and "
+                      "the analysis grid. Pinholes and notches in a curved top are filled where the surface is "
+                      "within the maximum angle.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
     def = this->add("nonplanar_max_height", coFloat);
     def->label    = L("Maximum nonplanar height");
     def->category = L("Quality");

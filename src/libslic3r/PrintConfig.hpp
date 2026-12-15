@@ -1556,6 +1556,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     // region class is at the preprocessor's nesting limit (C1009 with one more option).
     ((ConfigOptionFloat,               nonplanar_nozzle_tip_diameter))
     ((ConfigOptionBool,                nonplanar_top_surface_tip_lift))
+    ((ConfigOptionFloat,               nonplanar_flex_angle))
+    ((ConfigOptionBool,                nonplanar_smooth_boundaries))
 )
 
 // This object is mapped to Perl as Slic3r::Config::PrintRegion.
