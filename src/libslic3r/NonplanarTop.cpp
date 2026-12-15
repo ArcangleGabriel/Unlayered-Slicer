@@ -238,6 +238,108 @@ ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const 
     return union_ex(rects);
 }
 
+// UNLAYERED_MOD: rebuild a sharp corner the grid blunted. A top's outline is traced from surface samples 0.25 mm apart, so
+// at a sharp corner (Benchy's bow rail, where its two sides meet in a V) the tip falls between samples: the last half
+// millimetre of one side bent toward it, and the wall loops traced that kink as a nub. Where the outline turns more than
+// 50 deg within 0.6 mm, the two sides (0.5-1.5 mm before and after the turn) are extended to where they meet and the
+// corner put there, if that is within 0.4 mm of the traced one. A planar slicer's cut of the facets gets the V exactly.
+// `keep`: corners there are left alone (a seam with another top must stay as traced on both sides).
+static Polygon sharpen_corners(const Polygon &poly, const ExPolygons &keep)
+{
+    const size_t n = poly.points.size();
+    if (n < 6) return poly;
+    std::vector<Vec2d> v(n);
+    for (size_t i = 0; i < n; ++ i) v[i] = Vec2d(unscale<double>(poly.points[i].x()), unscale<double>(poly.points[i].y()));
+    // arc length from vertex 0
+    std::vector<double> sacc(n + 1, 0.);
+    for (size_t i = 0; i < n; ++ i) sacc[i + 1] = sacc[i] + (v[(i + 1) % n] - v[i]).norm();
+    const double L = sacc[n];
+    if (L < 4.) return poly;
+    // the point at arc length t (mod L)
+    auto at = [&](double t) {
+        t = std::fmod(std::fmod(t, L) + L, L);
+        const size_t i = size_t(std::upper_bound(sacc.begin(), sacc.end(), t) - sacc.begin()) - 1;
+        const size_t j = (i + 1) % n;
+        const double seg = sacc[i + 1] - sacc[i];
+        return seg > 1e-12 ? Vec2d(v[i] + (v[j] - v[i]) * ((t - sacc[i]) / seg)) : v[i];
+    };
+    auto turn = [&](double t) {
+        const Vec2d a = at(t) - at(t - 0.3), b = at(t + 0.3) - at(t);
+        if (a.norm() < 1e-9 || b.norm() < 1e-9) return 0.;
+        return std::acos(std::clamp(a.normalized().dot(b.normalized()), -1., 1.)) * 180. / M_PI;
+    };
+    // corners: runs of vertices where the outline turns over 50 deg
+    std::vector<char> sharp(n, 0);
+    bool any = false;
+    for (size_t i = 0; i < n; ++ i) if (turn(sacc[i]) > 50.) { sharp[i] = 1; any = true; }
+    if (! any) return poly;
+    struct Corner { double t0, t1; Vec2d X; };
+    std::vector<Corner> corners;
+    size_t start = 0;
+    while (start < n && sharp[start]) ++ start;
+    if (start == n) return poly;
+    for (size_t c = 0; c < n; ++ c) {
+        const size_t i = (start + c) % n;
+        if (! sharp[i] || sharp[(i + n - 1) % n]) continue;
+        size_t j = i;
+        while (sharp[(j + 1) % n] && (j + 1) % n != i) j = (j + 1) % n;
+        double t0 = sacc[i], t1 = sacc[j];
+        if (t1 < t0) t1 += L;
+        if (t1 - t0 > 0.6) continue; // a bend, not a corner
+        const double a0 = t0 - 0.5, a1 = t1 + 0.5;
+        const Vec2d p0 = at(a0 - 1.0), p1 = at(a0), q0 = at(a1), q1 = at(a1 + 1.0);
+        const Vec2d da = p1 - p0, db = q1 - q0;
+        const double den = da.x() * db.y() - da.y() * db.x();
+        if (std::abs(den) < 1e-9 * da.norm() * db.norm() + 1e-12) continue;
+        // the sides must be straight there (not a curve going into the corner)
+        if (turn(a0 - 0.5) > 15. || turn(a1 + 0.5) > 15.) continue;
+        const double u = ((q0 - p1).x() * db.y() - (q0 - p1).y() * db.x()) / den;
+        const Vec2d  X = p1 + da * u;
+        const Vec2d  mid = at(0.5 * (t0 + t1));
+        if ((X - mid).norm() > 0.4 || u < 0.) continue;
+        if (! keep.empty()) {
+            const Point px = Point::new_scale(X.x(), X.y());
+            bool kept = false;
+            for (const ExPolygon &e : keep) if (e.contains(px)) { kept = true; break; }
+            if (kept) continue;
+        }
+        corners.push_back({ a0, a1, X });
+    }
+    if (corners.empty()) return poly;
+    // rebuild: original vertices outside every [a0, a1], each corner as at(a0), X, at(a1)
+    auto inside = [&](double t, const Corner &cr) {
+        double tt = t;
+        while (tt < cr.t0) tt += L;
+        return tt <= cr.t1;
+    };
+    Points out;
+    std::vector<char> done(corners.size(), 0);
+    for (size_t i = 0; i < n; ++ i) {
+        int in = -1;
+        for (size_t k = 0; k < corners.size(); ++ k) if (inside(sacc[i], corners[k])) { in = int(k); break; }
+        if (in < 0) { out.push_back(poly.points[i]); continue; }
+        if (done[in]) continue;
+        done[in] = 1;
+        const Corner &cr = corners[in];
+        const Vec2d a = at(cr.t0), b = at(cr.t1);
+        out.push_back(Point::new_scale(a.x(), a.y()));
+        out.push_back(Point::new_scale(cr.X.x(), cr.X.y()));
+        out.push_back(Point::new_scale(b.x(), b.y()));
+    }
+    // a corner whose span holds no vertex of its own start is still added where it begins
+    for (size_t k = 0; k < corners.size(); ++ k) if (! done[k]) return poly;
+    return out.size() >= 3 ? Polygon(std::move(out)) : poly;
+}
+static ExPolygons sharpen_corners(const ExPolygons &in, const ExPolygons &keep)
+{
+    Polygons pp;
+    for (const ExPolygon &e : in) {
+        pp.push_back(sharpen_corners(e.contour, keep));
+        for (const Polygon &h : e.holes) pp.push_back(sharpen_corners(h, keep));
+    }
+    return union_ex(pp);
+}
+
 // UNLAYERED_MOD: the same columns as cells_to_expolygons, but outlined at sub-cell resolution. The square raster's 0.25 mm
 // stairs could not be simplified away (a Douglas-Peucker tolerance under the step keeps alternate corners: on a diagonal
 // edge a 0.18 mm sawtooth with a 0.35 mm period), and every curved loop and fill edge is an offset of this outline, so
@@ -2255,6 +2357,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // (a top too thin to survive the opening keeps its own outline)
                 if (! fp.empty()) p.footprint = std::move(fp);
             }
+        }
+        if (P.smooth_bounds && std::getenv("NPTOP_NO_SHARPEN") == nullptr) {
+            const ExPolygons keep = offset_ex(cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch >= 0 && c.patch != pid; }), float(scale_(1.)));
+            ExPolygons sh = sharpen_corners(p.footprint, keep);
+            if (! sh.empty()) p.footprint = std::move(sh);
         }
         p.layer_footprint.assign(P.n, ExPolygons());
         for (int k = 0; k < P.n; ++ k) {
