@@ -1327,6 +1327,39 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     const double lim = P.tilt > 0. ? G.g * P.tan_dir(P.max_angle, sgn * (q[0] - i), sgn * (q[1] - j)) + 0.015 : dz_cliff;
                     if (std::abs(dz) <= lim) cont = true; else if (G.cells[v].s > c.s) big = true;
                 }
+                // UNLAYERED_MOD: a cell with nothing on its far side (the object's outline: no surface within 1 mm of it
+                // there) whose rise toward q is only its own steep slope carried on is no foot: the top falls away over a
+                // rounded rim into the side wall. Taken out, the rim's outermost cells (Benchy's roof edge, sampled at
+                // 43-70 deg) printed flat to their top and held the deeper curved layers 0.5-1 mm back from the edge all
+                // along it. A gentle cell under a step (a deck's edge under a wall) is still a foot, and so is a narrow wall's
+                // rounded edge (Benchy's bow rim: the surface inward drops away again within 1 mm, the rim wall is printed
+                // planar as one piece).
+                if (big && ! cont && std::getenv("NPTOP_RIM_CLIFF") == nullptr) {
+                    const int oa = i - (q[0] - i), ob = j - (q[1] - j);
+                    bool far_side = false;
+                    if (G.inside(oa, ob))
+                        for (int v = G.first(oa, ob); v < G.last(oa, ob); ++ v) far_side |= std::abs(G.cells[v].s - c.s) < 1.0f;
+                    if (! far_side && double(c.slope) > P.max_angle) {
+                        // the rise to q's nearest surface over the cell, against the cell's own slope (25 % margin)
+                        double rise = 1e30;
+                        for (int v = G.first(q[0], q[1]); v < G.last(q[0], q[1]); ++ v)
+                            if (G.cells[v].ok && G.cells[v].s > c.s) rise = std::min(rise, double(G.cells[v].s - c.s));
+                        bool slab = rise <= 1.25 * G.g * std::tan(std::min(double(c.slope), 80.) * M_PI / 180.) + 0.015;
+                        // the surface carries on inward, no lower than this cell, for 1 mm
+                        const int di = q[0] - i, dj = q[1] - j;
+                        float prev = c.s;
+                        for (int st = 1; slab && st <= int(std::ceil(1.0 / G.g)); ++ st) {
+                            const int a2 = i + st * di, b2 = j + st * dj;
+                            if (! G.inside(a2, b2)) { slab = false; break; }
+                            float best = -1e30f;
+                            for (int v = G.first(a2, b2); v < G.last(a2, b2); ++ v)
+                                if (std::abs(G.cells[v].s - prev) < 1.f && G.cells[v].s > best) best = G.cells[v].s;
+                            if (best < c.s - 0.05f) slab = false;
+                            prev = best;
+                        }
+                        if (slab) big = false;
+                    }
+                }
                 if (big && ! cont) cliff[u] = 1;
             }
         }
@@ -2342,6 +2375,57 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                             }
                         keep[size_t(y) * bw + x] = kept;
                     }
+                // UNLAYERED_MOD: along the top's outer rim (cells beside a column with no top surface near theirs), runs of
+                // rim cells that print layer k shorter than ~1.5 mm drop it (an opening of the rim run, radius 0.75 mm): a
+                // deeper layer reaches the outline along a stretch or not at all. A top's edge at a small angle to the grid crosses its rounded rim one column deeper every
+                // few mm (Benchy's roof: every 4 mm), the rim cells cleared a deep layer in alternate runs of 2-3, and the
+                // layer reached the outline in 1 mm tongues, each with a short edge loop. NPTOP_NO_RIM_RUNS=1: off.
+                if (std::getenv("NPTOP_NO_RIM_RUNS") == nullptr) {
+                    auto is_rim = [&](int x, int y) {
+                        const int u = node[size_t(y) * bw + x];
+                        if (u < 0) return false;
+                        const Cell &c  = G.cells[u];
+                        const int   ci = G.ci(c), cj = G.cj(c);
+                        const int nb[4][2] = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+                        for (const auto &d : nb) {
+                            const int qa = ci + d[0], qb = cj + d[1];
+                            if (! G.inside(qa, qb)) return true;
+                            bool near = false;
+                            for (int v = G.first(qa, qb); v < G.last(qa, qb) && ! near; ++ v)
+                                near = G.cells[v].ok && std::abs(G.cells[v].s - c.s) < 1.f;
+                            if (! near) return true;
+                        }
+                        return false;
+                    };
+                    std::vector<char> rim(node.size(), 0);
+                    for (int y = 0; y < bh; ++ y)
+                        for (int x = 0; x < bw; ++ x) rim[size_t(y) * bw + x] = is_rim(x, y);
+                    const int rr = std::max(1, int(std::ceil(0.75 / G.g - 1e-9)));
+                    auto disk = [&](int x, int y, const std::function<bool(size_t)> &f) { // f over the rim cells within rr
+                        for (int dy = -rr; dy <= rr; ++ dy)
+                            for (int dx = -rr; dx <= rr; ++ dx) {
+                                const int xx = x + dx, yy = y + dy;
+                                if (dx * dx + dy * dy > rr * rr || xx < 0 || yy < 0 || xx >= bw || yy >= bh) continue;
+                                const size_t w = size_t(yy) * bw + xx;
+                                if (rim[w] && ! f(w)) return false;
+                            }
+                        return true;
+                    };
+                    // rim cells whose whole rim neighbourhood prints k (eroded), then grown back along the rim
+                    std::vector<char> rim_ero(node.size(), 0);
+                    for (int y = 0; y < bh; ++ y)
+                        for (int x = 0; x < bw; ++ x) {
+                            const size_t q = size_t(y) * bw + x;
+                            if (rim[q] && own_k(G.cells[node[q]]))
+                                rim_ero[q] = disk(x, y, [&](size_t w) { return own_k(G.cells[node[w]]); });
+                        }
+                    for (int y = 0; y < bh; ++ y)
+                        for (int x = 0; x < bw; ++ x) {
+                            const size_t q = size_t(y) * bw + x;
+                            if (! keep[q] || ! rim[q]) continue;
+                            keep[q] = ! disk(x, y, [&](size_t w) { return ! rim_ero[w]; });
+                        }
+                }
                 // Pieces left under the minimum go too: an island a few beads across printed as crumbs all the same.
                 {
                     const size_t min_cells = size_t(std::ceil(thin_a / (G.g * G.g)));
@@ -2650,7 +2734,14 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         p.layer_footprint.assign(P.n, ExPolygons());
         for (int k = 0; k < P.n; ++ k) {
             // The ramp's steps outlined along the kmin field's own contour (k + 0.5), not the zigzag edge of the cell mask.
-            const std::function<float(const Cell &)> kval = [](const Cell &c) { return float(c.kmin); };
+            // UNLAYERED_MOD: a steep rim cell (on the top only because it is on the outline: the rounded edge into the side
+            // wall) takes the depth the planar cut gives it (kclip, the shallowest of its neighbours): its own kmin flickered
+            // 0-2 from cell to cell along Benchy's roof edge, every curved layer under the top one stopped 0.5-1 mm short of
+            // the edge in a scalloped line, and its wall loops came out as a row of bumps. NPTOP_RIM_KMIN=1: kmin as is.
+            static const bool rim_kmin = std::getenv("NPTOP_RIM_KMIN") != nullptr;
+            const std::function<float(const Cell &)> kval = [&P](const Cell &c) {
+                return float(! rim_kmin && double(c.slope) > P.max_angle ? std::min(c.kmin, c.kclip) : c.kmin);
+            };
             const ExPolygons tk = smooth(intersection_ex(
                 cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }, 0, 0, -1, -1, &kval, float(k) + 0.5f),
                 offset_ex(tiles, float(scale_(0.5 * G.g)))));
@@ -3441,6 +3532,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     std::vector<Under> unders;
     std::vector<int>   under_of(patches.size(), -1); // the feature whose transition prints after this top's shell
     std::vector<char>  patch_virt(patches.size(), 0);
+    std::vector<int>   patch_lb(patches.size(), -1); // the last layer the feature on it is cut as air (its transition's top)
     {
         // one feature: the carried-on columns that touch (8-connected), whichever band of the top they joined; its
         // transition goes after the latest of those bands
@@ -3473,7 +3565,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
             Under un{ -1, -1, {}, 1e30, -1e30, 0., -1, 0., 1 };
             double ssum = 0.;
+            std::vector<int> touched;
             for (int ci : members) {
+                touched.push_back(G.cells[size_t(virt_of[size_t(ci)])].patch);
                 const Cell &c = G.cells[size_t(virt_of[size_t(ci)])];
                 un.smin = std::min(un.smin, double(c.s)); un.smax = std::max(un.smax, double(c.s)); ssum += c.s;
                 if (un.pid < 0 || patches[size_t(c.patch)].host_ref > patches[size_t(un.pid)].host_ref) un.pid = c.patch;
@@ -3488,6 +3582,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 if (layers[l]->print_z >= un.smax + 0.5 * P.h - 1e-6) { un.lb = l; break; }
             if (un.vr.empty() || un.lb < 0 || under_of[size_t(un.pid)] >= 0) continue;
             un.zb = layers[un.lb]->print_z;
+            for (int tp : touched) patch_lb[size_t(tp)] = std::max(patch_lb[size_t(tp)], un.lb);
             // no transition layer thicker than 1.2 layers where the surface is lowest
             un.m  = std::max(1, int(std::ceil((un.zb - un.smin) / (1.2 * P.h) - 1e-9)));
             under_of[size_t(un.pid)] = int(unders.size());
@@ -3622,7 +3717,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             const auto [l, q] = want[w];
             const size_t si = size_t(std::lower_bound(zs_sorted.begin(), zs_sorted.end(), zs[w]) - zs_sorted.begin());
             ExPolygons c = diff_ex(zone[q], si < sec.size() && zs_sorted[si] == zs[w] ?
-                (patch_virt[size_t(pid)] ? diff_ex(sec[si], virt_under(pid, zs[w])) : sec[si]) : ExPolygons());
+                (patch_virt[size_t(pid)] && l <= patch_lb[size_t(pid)] ? diff_ex(sec[si], virt_under(pid, zs[w])) : sec[si]) : ExPolygons());
             if (double(max_bot) > layers[l]->slice_z - 1e-6 && ! c.empty()) {
                 if (excl_layer != l) {
                     excl_layer = l;
@@ -3982,7 +4077,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         const double wall_band  = n_loops * 1.1 * (P.tip_r / 1.25) + 0.1; // wall loops, about a nozzle and a tenth each
         for (int l = std::min(p.cut_host, int(layers.size()) - 1); l > p.host; -- l) {
             const double pz = layers[l]->print_z;
-            const ExPolygons left = diff_ex(layers[l]->lslices, cut[l]);
+            ExPolygons left = diff_ex(layers[l]->lslices, cut[l]);
+            // (a feature standing on a carried-on top is the feature's, printed after the top: np_underfill)
+            for (const Under &un : unders)
+                if (layers[l]->print_z > un.smin) left = diff_ex(left, offset_ex(un.vr, float(scale_(0.5))));
             const ExPolygons inner_l = offset_ex(layers[l]->lslices, -float(scale_(wall_band)));
             const ExPolygons under = intersection_ex(intersection_ex(left, fpz), inner_l);
             const std::function<float(const Cell &)> fv = [&](const Cell &c) {

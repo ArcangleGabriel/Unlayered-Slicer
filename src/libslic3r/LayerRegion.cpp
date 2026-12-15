@@ -19,6 +19,7 @@
 #include "SVG.hpp"
 #include "Algorithm/RegionExpansion.hpp"
 #include "Support/SegmentSupportBounds.hpp"   // BELT_MOD
+#include "NonplanarTop.hpp"                    // UNLAYERED_MOD: nonplanar_held_above()
 #include "libslic3r.h"
 #include "Utils.hpp"
 
@@ -149,8 +150,17 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         fill_no_overlap
     );
     
-    if (this->layer()->upper_layer != NULL)
+    // UNLAYERED_MOD: nonplanar hold-back -- an island held off the layer above (printed after its top's shell, on this
+    // layer) still covers this one: without it the layer under the pause counted as a top there and only_one_wall_top
+    // dropped its inner walls (Benchy's bow rim under the side decks' host).
+    ExPolygons upper_with_held;
+    if (this->layer()->upper_layer != NULL) {
         g.upper_slices = &this->layer()->upper_layer->lslices;
+        if (ExPolygons held = nonplanar_held_above(*this->layer()); ! held.empty()) {
+            upper_with_held = union_ex(this->layer()->upper_layer->lslices, held);
+            g.upper_slices  = &upper_with_held;
+        }
+    }
 
     int region_id = this->region().print_object_region_id();
     if (this->layer()->upper_layer != NULL)
