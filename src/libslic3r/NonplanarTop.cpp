@@ -2317,9 +2317,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // clearance is redone for what changed, and if any cell then fails even the top layer, all of it is undone.
     if (P.n > 1 && std::getenv("NPTOP_NO_THIN") == nullptr) {
         // Opening radius 0.75 mm (width under ~1.5 mm goes: at 0.5 mm, 1-1.5 mm strips still printed as one loop and
-        // gap fill) and minimum island 6 mm2; NPTOP_THIN_R / NPTOP_THIN_A override them for testing.
+        // gap fill) and minimum island 20 mm2 (UNLAYERED_MOD: was 6: a 1.5 mm x 6 mm piece of a deeper layer where a narrow
+        // side deck widens printed as a lone sub-layer, walls and one fill line, under the top layer there and nowhere
+        // else along it; Benchy's stern kept one of two mirrored such pieces at 12); NPTOP_THIN_R / NPTOP_THIN_A override
+        // them for testing.
         const double thin_r = std::getenv("NPTOP_THIN_R") ? std::atof(std::getenv("NPTOP_THIN_R")) : 0.75;
-        const double thin_a = std::getenv("NPTOP_THIN_A") ? std::atof(std::getenv("NPTOP_THIN_A")) : 6.;
+        const double thin_a = std::getenv("NPTOP_THIN_A") ? std::atof(std::getenv("NPTOP_THIN_A")) : 20.;
         const int r = std::max(1, int(std::ceil(thin_r / G.g - 1e-9)));
         std::vector<int> kmin_before(NN);
         for (size_t u = 0; u < NN; ++ u) kmin_before[u] = G.cells[u].kmin;
@@ -4136,7 +4139,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // Hairline cuts and slivers where the footprint edge and the section nearly coincide are dropped:
                 // they would only give walls around nothing.
                 const float      eps = float(scale_(0.05));
-                ExPolygons       c   = opening_ex(union_ex(cut[l]), eps);
+                // UNLAYERED_MOD: the first opening drops cuts under ~0.3 mm across (was 0.1): a hairline ring where a top's
+                // footprint edge and the section T up nearly coincide survived only where it ran a little wider (two
+                // corners of a strip's end), and one side of Benchy lost 0.5 mm of its deck end on one layer while the
+                // mirrored side kept it. NPTOP_CUT_EPS (mm, radius) overrides it for testing.
+                static const double cut_eps_mm = std::getenv("NPTOP_CUT_EPS") ? std::atof(std::getenv("NPTOP_CUT_EPS")) : 0.15;
+                ExPolygons       c   = opening_ex(union_ex(cut[l]), float(scale_(cut_eps_mm)));
                 if (c.empty()) continue;
                 // np_underfill: around a feature the top was carried on under, the planar layers under the top keep
                 // only what is more than a speck (the cut zones of the top's bands and the feature's walls leave walled
@@ -4163,6 +4171,20 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     const ExPolygons left = smooth_free_edges(diff_ex(layers[l]->lslices, c), fd, edge_sigma);
                     c = opening_ex(union_ex(diff_ex(layers[l]->lslices, left), sep), eps);
                     if (c.empty()) continue;
+                }
+                // UNLAYERED_MOD: what the cut leaves narrower than ~0.7 mm (no room for a wall loop) next to it goes too: two cut corners at the end of
+                // a strip left the end face between them as a 0.3 mm tab, walled as a stub narrower than the strip
+                // (Benchy's side deck, where the hull side starts under it). The model's own thin parts away from the cut
+                // stay. NPTOP_NO_CUT_TABS=1: off.
+                if (std::getenv("NPTOP_NO_CUT_TABS") == nullptr) {
+                    static const double tab_mm = std::getenv("NPTOP_CUT_TAB_R") ? std::atof(std::getenv("NPTOP_CUT_TAB_R")) : 0.35;
+                    const float      tab_r = float(scale_(tab_mm));
+                    const ExPolygons left  = diff_ex(layers[l]->lslices, c);
+                    const ExPolygons near  = offset_ex(c, float(scale_(0.1)));
+                    bool             grew  = false;
+                    for (const ExPolygon &t : diff_ex(left, opening_ex(left, tab_r)))
+                        if (! intersection_ex(ExPolygons{ t }, near).empty()) { c.push_back(t); grew = true; }
+                    if (grew) c = union_ex(c);
                 }
                 out.cut[l] = c;
                 if (const char *dp = std::getenv("NPTOP_DEBUG_CUT")) {
