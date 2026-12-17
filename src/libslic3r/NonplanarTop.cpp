@@ -683,6 +683,7 @@ struct NpCached
     std::vector<Shell>   shells;
     std::vector<const Layer *> layers;
     std::vector<ExPolygons>    cut; // per layer: what the slice-level clip took away (the shells' band)
+    std::vector<ExPolygons>    hole; // per layer: the part of cut left in the slices, clipped after the perimeters (see below)
     ExPolygons                 cover; // what the top curved layers cover (their beads, closed)
     std::vector<ExPolygons>    held_under; // per layer: where it stands on a held island printed with a shell (not the clipped layer below)
     std::vector<ExPolygons>    held_above; // per layer: held islands on the layer above (printed later), so not a real top here
@@ -1264,8 +1265,23 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     const size_t NN = G.cells.size();
     const auto   t_grid = std::chrono::steady_clock::now();
     // Hold-back islands (see the passes around the patch loop): per column, the highest printed point of material that is not a
-    // top's while the top that holds it (host_ref colcap_ref and earlier) prints. +inf where nothing is held.
-    std::vector<float> colcap(size_t(G.ncols()), 1e30f), colcap_ref(size_t(G.ncols()), -1e30f);
+    // top's while the top that holds it (and earlier ones) prints: (that top's host_ref, the point) per held island.
+    // UNLAYERED_MOD: one entry per island. With a single height and host per column, a wall held twice (Benchy's cabin, at
+    // 14.5 for the side decks and at 16.5 for the bow deck) counted as held at the lower one until the later top: the bow
+    // deck was found clear right beside a cabin wall that stood 1.25 mm over it by then.
+    std::vector<std::vector<std::pair<float, float>>> colcaps((size_t(G.ncols())));
+    // The pass right after the first one takes a column as held at its lowest point until its last top prints: the first pass
+    // holds nothing, so a feature on a top (Benchy's chimney) splits it, and the islands found for the parts would keep it
+    // split for good. The later passes, the last one included, are exact.
+    bool caps_merged = false;
+    auto cap_at = [&colcaps, &caps_merged](size_t ci, double H) {
+        double cap = 1e30, last = -1e30;
+        for (const auto &[ref, below] : colcaps[ci]) {
+            last = std::max(last, double(ref));
+            if (caps_merged || H <= double(ref) + 1e-6) cap = std::min(cap, double(below));
+        }
+        return H <= last + 1e-6 ? cap : 1e30;
+    };
     // The node of column (i, j) on the same surface as height s (within tol), or -1.
     auto node_near = [&G](int i, int j, double s, double tol) {
         int best = -1;
@@ -1301,13 +1317,41 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (edge_ok[u]) { G.cells[u].ok = true; G.cells[u].why = 0; }
     }
 
+    // UNLAYERED_MOD: one steep facet in a gentle surface (a mesh triangle a fraction of a degree over the limit, hit by a
+    // single column: Benchy's bow deck, 16.7 deg, has some of 17.0-17.8) is not a steep spot: over the cell's own neighbours
+    // the surface rises no more than a gentle one does. Left out it was a hole in the top, and with the cliff test below it
+    // broke the deck beside the cabin into crumbs of tops, each with a cut of its own. NPTOP_NO_FACET=1: off.
+    const std::vector<Cell> cells_strict = G.cells;
+    if (std::getenv("NPTOP_NO_FACET") == nullptr) {
+        const double lim = G.g * std::tan(P.max_angle * M_PI / 180.) + 0.015;
+        for (int pass_i = 0; pass_i < 2; ++ pass_i) {
+            std::vector<size_t> fill;
+            for (size_t u = 0; u < NN; ++ u) {
+                const Cell &c = G.cells[u];
+                if (! c.hit || c.ok || c.why != 3 || double(c.slope) > P.max_angle + 1. || double(c.s) - double(c.bot) < P.T + P.h - 1e-6) continue;
+                const int i = G.ci(c), j = G.cj(c);
+                const int nb[4][2] = { {i + 1, j}, {i - 1, j}, {i, j + 1}, {i, j - 1} };
+                int  n_ok = 0;
+                bool gentle = true;
+                for (const auto &q : nb) {
+                    const int v = G.inside(q[0], q[1]) ? node_near(q[0], q[1], c.s, lim) : -1;
+                    if (v < 0) gentle = false; else n_ok += G.cells[v].ok;
+                }
+                if (gentle && n_ok >= 3) fill.push_back(u);
+            }
+            for (size_t u : fill) { G.cells[u].ok = true; G.cells[u].why = 0; }
+            if (std::getenv("NPTOP_DEBUG") != nullptr) std::fprintf(stderr, "np facet: %zu cells filled\n", fill.size());
+            if (fill.empty()) break;
+        }
+    }
+
     // ---- patches (iterated: removing cells can change a patch's host and its neighbours)
     // A cliff between two gentle cells (the side of a ramp standing on a gentle base, a tower wall one cell wide)
     // must not lie inside a top: a curved line across it would drop through material printed beside it (angle
     // test: 0.33 mm). Both sides of it stay planar, so the curved tops end there. (A neighbour column with another
     // gentle node on the same surface continues the top: that is not a cliff.)
     const double dz_cliff = G.g * std::tan(P.max_angle * M_PI / 180.) + 0.015;
-    {
+    auto drop_cliff_feet = [&](bool any_above) {
         std::vector<char> cliff(NN, 0);
         for (size_t u = 0; u < NN; ++ u) {
             const Cell &c = G.cells[u];
@@ -1325,7 +1369,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     const double dz  = double(G.cells[v].s) - double(c.s);
                     const double sgn = dz >= 0. ? 1. : -1.;
                     const double lim = P.tilt > 0. ? G.g * P.tan_dir(P.max_angle, sgn * (q[0] - i), sgn * (q[1] - j)) + 0.015 : dz_cliff;
-                    if (std::abs(dz) <= lim) cont = true; else if (G.cells[v].s > c.s) big = true;
+                    if (std::abs(dz) <= lim) cont = true;
+                    // UNLAYERED_MOD: only material that stands there (its span reaches down to this surface) is a cliff. A
+                    // roof hanging over the deck is none: under it every cell beside one that is not ok counted as a
+                    // foot and fell out as well. any_above: those too.
+                    else if (G.cells[v].s > c.s && (any_above || double(G.cells[v].bot) <= double(c.s) + P.h)) big = true;
                 }
                 // UNLAYERED_MOD: a cell with nothing on its far side (the object's outline: no surface within 1 mm of it
                 // there) whose rise toward q is only its own steep slope carried on is no foot: the top falls away over a
@@ -1365,6 +1413,34 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
         for (size_t u = 0; u < NN; ++ u)
             if (cliff[u]) { G.cells[u].ok = false; G.cells[u].why = 8; }
+    };
+    {
+        // UNLAYERED_MOD: what the facet fill and the overhead test bring back mends tops; it makes no small new ones (a
+        // window sill under the roof): a connected surface under 8 mm2 keeps the strict tests. NPTOP_CLIFF_ANY=1: all do.
+        std::vector<Cell> mended = G.cells;
+        G.cells = cells_strict;
+        drop_cliff_feet(true);
+        if (std::getenv("NPTOP_CLIFF_ANY") == nullptr) {
+            std::swap(G.cells, mended); // mended: now the strict result
+            drop_cliff_feet(false);
+            std::vector<char> seen(NN, 0);
+            for (size_t u0 = 0; u0 < NN; ++ u0) {
+                if (! G.cells[u0].ok || seen[u0]) continue;
+                std::vector<int> comp{ int(u0) };
+                seen[u0] = 1;
+                for (size_t n = 0; n < comp.size(); ++ n) {
+                    const Cell c = G.cells[comp[n]];
+                    const int  a = G.ci(c), b = G.cj(c);
+                    const int  nb[4][2] = { {a + 1, b}, {a - 1, b}, {a, b + 1}, {a, b - 1} };
+                    for (const auto &q : nb)
+                        if (G.inside(q[0], q[1]))
+                            for (int v = G.first(q[0], q[1]); v < G.last(q[0], q[1]); ++ v)
+                                if (G.cells[v].ok && ! seen[v] && std::abs(G.cells[v].s - c.s) <= dz_cliff) { seen[v] = 1; comp.push_back(v); }
+                }
+                if (double(comp.size()) * G.g * G.g < 8.)
+                    for (int u : comp) G.cells[u] = mended[u];
+            }
+        }
     }
 
     std::vector<Patch> patches;
@@ -1398,11 +1474,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     std::vector<int> cov_of(NN, -1);
     int probe_node = -1;
     if (const char *pr = std::getenv("NPTOP_PROBE_NODE")) {
-        // "x,y" in the slice frame (mm): the topmost node of that column
-        double px = 0, py = 0;
-        if (std::sscanf(pr, "%lf,%lf", &px, &py) == 2) {
+        // "x,y[,level]" in the slice frame (mm): the topmost node of that column, or the one at that level
+        double px = 0, py = 0; int lv = 0;
+        if (std::sscanf(pr, "%lf,%lf,%d", &px, &py, &lv) >= 2) {
             const int a = int(std::lround((px - G.x0) / G.g)), b = int(std::lround((py - G.y0) / G.g));
-            if (G.inside(a, b) && G.first(a, b) < G.last(a, b)) probe_node = G.first(a, b);
+            if (G.inside(a, b) && G.first(a, b) + lv < G.last(a, b)) probe_node = G.first(a, b) + lv;
         }
     }
     double clr_ms = 0.; size_t clr_calls = 0, clr_passes = 0;
@@ -1508,7 +1584,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                         continue;
                                 }
                                 // a held island: printed up to its pause so far
-                                const double cap = H <= double(colcap_ref[ci]) + 1e-6 ? double(colcap[ci]) : 1e30;
+                                const double cap = cap_at(ci, H);
                                 if (double(q.bot) >= cap - 1e-6)
                                     continue;
                                 if (q.ok && q.patch >= 0 && q.kmin < P.n) {
@@ -1536,7 +1612,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                         // a top printed earlier: its whole shell (less what a later top prints there)
                                         t = std::max(t, float(cb >= 0 && hb < H ? double(q.s) : double(q.s) - (P.n - q.kmax) * P.h));
                                     else
-                                        t = std::max(t, float(std::min(double(q.s) - (P.n - q.kmin) * P.h + 0.5 * P.h, H))); // later: its planar part so far
+                                        // later: its planar part so far. UNLAYERED_MOD: held back too (a cabin wall that runs up
+                                        // into the roof's top counted as standing at H where the wall beside it was held)
+                                        t = std::max(t, float(std::min({ double(q.s) - (P.n - q.kmin) * P.h + 0.5 * P.h, H, cap })));
                                 } else
                                     t = std::max(t, float(std::min({ double(q.s) + 0.5 * P.h, H, cap })));
                             }
@@ -1658,7 +1736,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // first layer where it is safe to print it after the top's shell (the shells and the planar material printed by then stay
     // under it, nozzle cone included) up to the top's host it is printed after the shell, flat, on its own layer below.
     // Printing it first made the shell clear it: a planar ring all around it. Only the cells the paused island is still too
-    // close to stay planar. The tops are found again with the held islands printed only up to their pause (colcap), until the
+    // close to stay planar. The tops are found again with the held islands printed only up to their pause (colcaps), until the
     // held set settles; if it does not, nothing is held (the old way).
     struct HeldIsland { int pid; int layer; ExPolygon area; std::vector<int> cols; double host_ref; };
     std::vector<HeldIsland> held_islands;
@@ -1738,6 +1816,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     const double hold_allow_top = 0.05;
     // NPTOP_EDGE_SIGMA=<mm>: smoothing of the edges cut into planar layers (smooth_free_edges); 0 = off
     const double edge_sigma = std::getenv("NPTOP_EDGE_SIGMA") != nullptr ? std::atof(std::getenv("NPTOP_EDGE_SIGMA")) : 0.9;
+    // UNLAYERED_MOD: under a top whose depth varies (a ramp: its cut steps from zone to zone) the steps are smoothed harder.
+    const double ramp_sigma = std::getenv("NPTOP_RAMP_SIGMA") != nullptr ? std::atof(std::getenv("NPTOP_RAMP_SIGMA")) : edge_sigma > 0 ? std::max(edge_sigma, 1.5) : 0.;
+    std::vector<char> ramped(layers.size(), 0);
     // The candidates of the last find_held_islands (layer, columns), in layer order: what of them is not held prints normally.
     std::vector<std::pair<int, std::vector<int>>> hold_cands;
     // A held island goes down after its top's shell, beside everything printed normally up to the host, the candidates'
@@ -1988,13 +2069,15 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         return res;
     };
     auto set_caps = [&](const std::vector<HeldIsland> &hs) {
-        std::fill(colcap.begin(), colcap.end(), 1e30f);
-        std::fill(colcap_ref.begin(), colcap_ref.end(), -1e30f);
+        for (auto &v : colcaps) v.clear();
         for (const HeldIsland &h : hs) {
-            const float below = h.layer > 0 ? float(layers[h.layer - 1]->print_z) : 0.f;
+            // What stands under the held piece is the highest layer below it that has the column (a chimney's bore widens
+            // under its rim: there only the rim is held, over air, and the layer under it does not stand).
             for (int c : h.cols) {
-                colcap[c]     = std::min(colcap[c], below);
-                colcap_ref[c] = std::max(colcap_ref[c], float(patches[h.pid].host_ref));
+                const Point pt = Point::new_scale(G.cx(c % G.nx), G.cy(c / G.nx));
+                int j = h.layer - 1;
+                while (j >= 0 && std::none_of(layers[j]->lslices.begin(), layers[j]->lslices.end(), [&pt](const ExPolygon &e) { return e.contains(pt); })) -- j;
+                colcaps[size_t(c)].emplace_back(float(patches[h.pid].host_ref), j >= 0 ? float(layers[j]->print_z) : 0.f);
             }
         }
     };
@@ -2014,7 +2097,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
         return double(common) >= 0.8 * n;
     };
-    for (int hpass = 0; hpass < 5; ++ hpass) {
+    for (int hpass = 0; hpass < 6; ++ hpass) {
+    caps_merged = hpass == 1;
     if (hpass > 0) { G.cells = cells0; next_band = 1; dropped_cells = 0; dropped_why = nullptr; }
     for (int iter = 0; iter < 30; ++ iter) {
         for (Cell &c : G.cells) c.patch = -1;
@@ -2187,10 +2271,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         std::fprintf(stderr, "\n");
     }
     if (hs.empty() && hpass == 0) break;                                            // nothing to hold
-    if (hpass > 0 && sig == held_sig) { held_islands = std::move(hs); break; }     // settled: the caps used are these
+    if (hpass > 1 && sig == held_sig) { held_islands = std::move(hs); break; }     // settled: the caps used are these
     // (A partly held piece can reshape the tops a lot -- a rim ring held lets a banded deck become fewer tops -- so the held
-    // set gets a few passes to settle before the fallback; pass 4 is then the final one.)
-    if (hpass >= 3) {
+    // set gets a few passes to settle before the fallback; pass 5 is then the final one.)
+    if (hpass >= 4) {
         // Not settled (fringe pieces move between passes): keep the islands both passes hold, and find the tops once more
         // with exactly their caps.
         final_set.clear();
@@ -3655,7 +3739,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 e.holes.erase(std::remove_if(e.holes.begin(), e.holes.end(), [](const Polygon &h) { return std::abs(h.area()) < scale_(1.) * scale_(1.) * 1.; }),
                               e.holes.end());
             const std::function<float(const Cell &)> kcv = [](const Cell &c) { return float(c.kclip); };
-            ExPolygons le_prev;
+            ExPolygons le_prev, full_depth;
             for (size_t q = 0; q < kvals.size(); ++ q) {
                 const ExPolygons le = q + 1 == kvals.size() ? pcells_r :
                     intersection_ex(cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }, 0, 0, -1, -1, &kcv,
@@ -3663,20 +3747,29 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 if (kvals[q] != 0) {
                     zone[q] = intersection_ex(le_prev.empty() ? le : diff_ex(le, le_prev), fp_plus);
                     append(ramp, zone[q]);
-                }
+                } else
+                    full_depth = le;
                 le_prev = le;
             }
             // The footprint's margin past the cells takes the zone of the cells beside it (the highest kclip first): as
             // kclip 0 it was cut a full T deep beside a ramp whose shallower cut stood next to it, a speck of hole in
             // each planar layer there that the walls looped around (Benchy's bow deck).
             ExPolygons margin = diff_ex(fp_plus, pcells_r);
-            for (size_t q = kvals.size(); q -- > 0 && ! margin.empty();) {
-                if (kvals[q] == 0 || zone[q].empty()) continue;
-                const ExPolygons part = intersection_ex(margin, offset_ex(zone[q], float(scale_(2. * G.g))));
-                if (part.empty()) continue;
-                zone[q] = union_ex(zone[q], part);
-                append(ramp, part);
-                margin = diff_ex(margin, part);
+            // UNLAYERED_MOD: in a second round, what is farther out (the outline grows up to 1 mm past the cells along the
+            // facets, NPTOP_FP_GROW), unless it lies beside cells cut to full depth. Left to kclip 0 it was a pit a full T deep
+            // under a single curved layer, walled in the planar layer (an oval loop at either end of Benchy's bow deck).
+            for (const double reach : { 2. * G.g, 1.25 }) {
+                if (reach > 2. * G.g && kvals.front() != 0) break; // (no full-depth zone: nothing to fall into)
+                if (reach > 2. * G.g && ! margin.empty() && ! full_depth.empty())
+                    margin = diff_ex(margin, offset_ex(full_depth, float(scale_(2. * G.g))));
+                for (size_t q = kvals.size(); q -- > 0 && ! margin.empty();) {
+                    if (kvals[q] == 0 || zone[q].empty()) continue;
+                    const ExPolygons part = intersection_ex(margin, offset_ex(zone[q], float(scale_(reach))));
+                    if (part.empty()) continue;
+                    zone[q] = union_ex(zone[q], part);
+                    append(ramp, part);
+                    margin = diff_ex(margin, part);
+                }
             }
         }
         for (size_t q = 0; q < kvals.size(); ++ q)
@@ -3753,6 +3846,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     std::fclose(f);
                 }
             }
+            if (kvals.size() > 1 && ! c.empty()) ramped[l] = 1;
             append(cut[l], std::move(c));
         }
     }
@@ -4101,6 +4195,15 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             ExPolygons E = union_ex(under, need);
             E = opening_ex(E, float(scale_(0.1)));
             E.erase(std::remove_if(E.begin(), E.end(), [](const ExPolygon &e) { return std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR < 0.3; }), E.end());
+            // UNLAYERED_MOD: a speck under the top (< 1 mm2, no room for more than one tiny loop) is left out, not printed
+            const auto speck = [&fpz](const ExPolygon &e) {
+                if (std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR >= 1.) return false;
+                double out = 0.;
+                for (const ExPolygon &o : diff_ex(ExPolygons{ e }, fpz)) out += std::abs(o.area());
+                return out <= 0.1 * std::abs(e.area());
+            };
+            for (const ExPolygon &e : E) if (speck(e)) cut[l].push_back(e);
+            E.erase(std::remove_if(E.begin(), E.end(), speck), E.end());
             for (const ExPolygon &e : intersection_ex(E, fpz)) area_fp += std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR;
             for (const ExPolygon &e : diff_ex(E, fpz)) area_wall += std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR;
             if (! E.empty()) {
@@ -4124,6 +4227,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                          p.cut_host, p.host, area_fp, area_wall);
     }
     out.cut.assign(layers.size(), ExPolygons());
+    out.hole.assign(layers.size(), ExPolygons());
     // the slices as the model has them, before the cuts (a held island's fill tells skin from sparse by them)
     std::vector<ExPolygons> orig_lslices(layers.size());
     for (size_t l = 0; l < layers.size(); ++ l) orig_lslices[l] = layers[l]->lslices;
@@ -4168,7 +4272,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     Lines fl = to_lines(layers[l]->lslices);
                     append(fl, to_lines(sep));
                     const AABBTreeLines::LinesDistancer<Line> fd(std::move(fl));
-                    const ExPolygons left = smooth_free_edges(diff_ex(layers[l]->lslices, c), fd, edge_sigma);
+                    const ExPolygons left = smooth_free_edges(diff_ex(layers[l]->lslices, c), fd, ramped[l] ? ramp_sigma : edge_sigma);
                     c = opening_ex(union_ex(diff_ex(layers[l]->lslices, left), sep), eps);
                     if (c.empty()) continue;
                 }
@@ -4176,6 +4280,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // a strip left the end face between them as a 0.3 mm tab, walled as a stub narrower than the strip
                 // (Benchy's side deck, where the hull side starts under it). The model's own thin parts away from the cut
                 // stay. NPTOP_NO_CUT_TABS=1: off.
+                {
+                    // notches in the cut narrower than 2 r (between two tops' cuts) closed, within the layer
+                    static const double close_mm = std::getenv("NPTOP_CUT_CLOSE") ? std::atof(std::getenv("NPTOP_CUT_CLOSE")) : 0.6;
+                    const float r = ramped[l] ? float(scale_(close_mm)) : 0.f;
+                    if (r > 0) c = intersection_ex(closing_ex(c, r), layers[l]->lslices);
+                }
                 if (std::getenv("NPTOP_NO_CUT_TABS") == nullptr) {
                     static const double tab_mm = std::getenv("NPTOP_CUT_TAB_R") ? std::atof(std::getenv("NPTOP_CUT_TAB_R")) : 0.35;
                     const float      tab_r = float(scale_(tab_mm));
@@ -4187,6 +4297,21 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     if (grew) c = union_ex(c);
                 }
                 out.cut[l] = c;
+                // UNLAYERED_MOD: a cut piece clear of the layer's outer walls (a hole in the middle of a layer, where a
+                // top's ramp starts away from its edge: Benchy's bow deck in front of the cabin) is not cut out of the
+                // slices: the perimeters would loop it with walls of their own, under the shell, crowding the walls beside
+                // it (a tangle where it ran close to them). It is clipped out of the layer's walls and fill after the
+                // perimeters instead (nonplanar_top_retype_surfaces), as an edge of the infill. NPTOP_CUT_WALLS=1: off.
+                if (std::getenv("NPTOP_CUT_WALLS") == nullptr) {
+                    const ExPolygons band = diff_ex(layers[l]->lslices, offset_ex(layers[l]->lslices, -float(scale_(0.6))));
+                    ExPolygons edge, inner;
+                    for (const ExPolygon &e : c)
+                        (intersection_ex(ExPolygons{ e }, band).empty() ? inner : edge).push_back(e);
+                    if (! inner.empty()) {
+                        out.hole[l] = inner;
+                        c = edge;
+                    }
+                }
                 if (const char *dp = std::getenv("NPTOP_DEBUG_CUT")) {
                     static std::mutex dmx2;
                     std::lock_guard<std::mutex> lk(dmx2);
@@ -4634,6 +4759,33 @@ void nonplanar_top_retype_surfaces(PrintObject &object)
         size_t n = 0; for (const ExPolygons &c : cached->cut) n += ! c.empty();
         std::fprintf(stderr, "np retype: %zu layers with a cut\n", n);
     }
+    // The holes left in the slices (see out.hole): clipped out of the walls, gap fill and fill areas now, so the infill
+    // simply ends at them.
+    if (cached->hole.size() == layers.size())
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()), [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t l = range.begin(); l < range.end(); ++ l) {
+                const ExPolygons &hole = cached->hole[l];
+                if (hole.empty()) continue;
+                const BoundingBox hb = get_extents(hole);
+                for (LayerRegion *layerm : layers[l]->regions()) {
+                    for (ExtrusionEntityCollection *eec : { &layerm->perimeters, &layerm->thin_fills }) {
+                        ExtrusionEntityCollection kept;
+                        kept.no_sort = eec->no_sort;
+                        bool changed = false;
+                        for (const ExtrusionEntity *e : eec->entities) changed |= clip_entity(e, hole, hb, kept);
+                        if (changed) *eec = std::move(kept);
+                    }
+                    for (SurfaceCollection *sc : { &layerm->slices, &layerm->fill_surfaces }) {
+                        Surfaces out;
+                        for (Surface &srf : sc->surfaces)
+                            for (ExPolygon &ex : diff_ex(srf.expolygon, hole)) out.emplace_back(srf, std::move(ex));
+                        sc->surfaces = std::move(out);
+                    }
+                    layerm->fill_expolygons            = diff_ex(layerm->fill_expolygons, hole);
+                    layerm->fill_no_overlap_expolygons = diff_ex(layerm->fill_no_overlap_expolygons, hole);
+                }
+            }
+        });
     // "The shell is the top": a planar top that only exists because the layer above was taken away for a shell
     // is not a top surface. It becomes internal: sparse infill runs up to the shell, which sits on it the way a planar
     // top shell sits on infill; no top shells grow down from it and nothing irons it. With little or no infill there
