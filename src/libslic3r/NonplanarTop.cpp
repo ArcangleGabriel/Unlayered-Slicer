@@ -1482,6 +1482,30 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
     }
     double clr_ms = 0.; size_t clr_calls = 0, clr_passes = 0;
+    // UNLAYERED_MOD: (set once the tops and their hosts are settled, see "edge depth") a top's own shoulder counts as cut with it.
+    bool own_shoulder = false;
+    // Height of a column's surface node q that is on no top, at host H under curved layer k, when it is the shoulder of a top
+    // printing at H: a column beside that top's cells, at most a hair over them, too steep to be on the top itself (the rounded
+    // edge of a rim or a roof). It lies inside the top's footprint and is cut to the depth of the shallowest cell beside it.
+    auto shoulder_top = [&](const Cell &q, double H, int k) {
+        int kq = -1;
+        const int qa = G.ci(q), qb = G.cj(q);
+        // (within 0.5 mm, as far as the footprint reaches past the cells to the outline)
+        const int rs = std::max(1, int(std::floor(0.5 / G.g + 1e-9)));
+        for (int dj = -rs; dj <= rs; ++ dj)
+            for (int di = -rs; di <= rs; ++ di) {
+                if ((di == 0 && dj == 0) || di * di + dj * dj > std::max(2, rs * rs) || ! G.inside(qa + di, qb + dj)) continue;
+                for (int w = G.first(qa + di, qb + dj); w < G.last(qa + di, qb + dj); ++ w) {
+                    const Cell &n = G.cells[w];
+                    if (n.ok && n.patch >= 0 && n.kmin < P.n && cov_of[w] < 0 && patches[n.patch].host_ref == H &&
+                        double(q.s) <= double(n.s) + 0.05 && double(n.s) - double(q.s) < 1.)
+                        kq = std::max(kq, n.kmin);
+                }
+            }
+        if (kq < 0) return 1e30;
+        const double v = double(q.s) - (P.n - kq) * P.h + 0.5 * P.h;
+        return kq <= k - 1 ? std::max(v, double(q.s) - (P.n - k) * P.h) : v;
+    };
     // pass[k][node]: curved layer k clears at that node (pass_cov: printed by the top it is handed over to). Kept between
     // calls: a warm call (after the shingle) starts from the settled state and only redoes the hosts near what changed.
     std::vector<std::vector<char>> pass, pass_cov;
@@ -1616,7 +1640,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                         // into the roof's top counted as standing at H where the wall beside it was held)
                                         t = std::max(t, float(std::min({ double(q.s) - (P.n - q.kmin) * P.h + 0.5 * P.h, H, cap })));
                                 } else
-                                    t = std::max(t, float(std::min({ double(q.s) + 0.5 * P.h, H, cap })));
+                                    t = std::max(t, float(std::min({ double(q.s) + 0.5 * P.h, H, cap, own_shoulder && ! q.ok ? shoulder_top(q, H, k) : 1e30 })));
                             }
                             top[ci] = t;
                             rel[ci] = rl;
@@ -2392,6 +2416,40 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                      std::chrono::duration<double, std::milli>(t_patches - t_grid).count(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_patches).count());
         std::fprintf(stderr, "np clearance: %zu calls, %zu passes, %.0f ms; grid %d x %d, %zu patches\n", clr_calls, clr_passes, clr_ms, G.nx, G.ny, patches.size());
     }
+    // UNLAYERED_MOD: edge depth. The tops and the layers they print at are settled; only how many curved layers each cell takes is
+    // looked at again, with every top's own shoulder at the height it is cut to. Taken at full height (as above), it stood in
+    // the way of each curved layer under the top one within a tip's reach of the edge: Benchy's rims (1.75 mm across) printed
+    // one curved layer over visible planar steps, and the roof's lowest curved layer had no walls round its edge. Done here,
+    // not in the search for the tops: there it moved the layers tops print at. A cell never ends up with fewer layers.
+    // NPTOP_NO_EDGE_DEPTH=1: off.
+    if (P.n > 1 && ! patches.empty() && std::getenv("NPTOP_NO_EDGE_DEPTH") == nullptr) {
+        std::vector<int> kmin0(NN), kmax0(NN), cov0 = cov_of, redo;
+        for (size_t u = 0; u < NN; ++ u) {
+            Cell &c = G.cells[u];
+            kmin0[u] = c.kmin;
+            kmax0[u] = c.kmax;
+            if (c.ok && c.patch >= 0 && c.kmin > 0 && c.kmin < P.n) { c.kmin = 0; redo.push_back(int(u)); }
+        }
+        own_shoulder = true;
+        size_t deeper = 0;
+        bool   worse  = false;
+        if (! redo.empty()) {
+            clearance(&redo);
+            for (size_t u = 0; u < NN && ! worse; ++ u) {
+                const Cell &c = G.cells[u];
+                worse = c.ok && c.patch >= 0 && (c.kmin > kmin0[u] || c.kmax > kmax0[u]);
+                deeper += c.ok && c.patch >= 0 && c.kmin < kmin0[u];
+            }
+            if (worse) {
+                own_shoulder = false;
+                for (size_t u = 0; u < NN; ++ u) { G.cells[u].kmin = kmin0[u]; G.cells[u].kmax = kmax0[u]; }
+                cov_of = cov0;
+                clearance(nullptr);
+            }
+        }
+        if (std::getenv("NPTOP_DEBUG") != nullptr)
+            std::fprintf(stderr, "np edge depth: %zu cells take more curved layers%s\n", deeper, worse ? " (reverted: a cell took fewer)" : "");
+    }
     // UNLAYERED_MOD: no sliver curved layers. Where only a strip a bead or two wide clears a deeper curved layer (along
     // a rim's inner edge, under the top of a band near its high end), that strip printed as a curved layer of its own:
     // broken loops and gap-fill crumbs (Benchy's bow rim, the layer under the top one). Per top and per layer k below
@@ -2462,6 +2520,42 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                             }
                         keep[size_t(y) * bw + x] = kept;
                     }
+                // UNLAYERED_MOD: a top that is itself a narrow strip keeps a deeper layer that clears over most of it: there is no
+                // wider part for that layer to be a sliver of, and dropping it left one curved layer over planar steps.
+                if (std::find(keep.begin(), keep.end(), char(1)) == keep.end()) {
+                    size_t n_top = 0, n_k = 0;
+                    for (int u : node) if (u >= 0) { ++ n_top; n_k += own_k(G.cells[u]); }
+                    if (5 * n_k >= 3 * n_top)
+                        for (size_t q = 0; q < node.size(); ++ q) keep[q] = node[q] >= 0 && own_k(G.cells[node[q]]);
+                }
+                // UNLAYERED_MOD: what the opening only shaved off a piece that stays (its corners: scraps under 0.6 mm2 touching it)
+                // stays as well. Without them a deeper layer lost the corners of a roof and ended ragged across a rim.
+                // NPTOP_THIN_SCRAP=<mm2>, 0: off.
+                {
+                    static const double scrap_a = std::getenv("NPTOP_THIN_SCRAP") ? std::atof(std::getenv("NPTOP_THIN_SCRAP")) : 0.6;
+                    const size_t max_cells = size_t(std::floor(scrap_a / (G.g * G.g)));
+                    std::vector<char> seen(node.size(), 0);
+                    std::vector<int>  comp, stack, restore;
+                    for (size_t s0 = 0; s0 < node.size(); ++ s0) {
+                        if (seen[s0] || keep[s0] || node[s0] < 0 || ! own_k(G.cells[node[s0]])) continue;
+                        comp.clear(); stack.assign(1, int(s0)); seen[s0] = 1;
+                        bool touches = false;
+                        while (! stack.empty()) {
+                            const int q = stack.back(); stack.pop_back();
+                            comp.push_back(q);
+                            const int qx = q % bw, qy = q / bw;
+                            const int nb[4][2] = { {qx + 1, qy}, {qx - 1, qy}, {qx, qy + 1}, {qx, qy - 1} };
+                            for (const auto &n2 : nb) {
+                                if (n2[0] < 0 || n2[1] < 0 || n2[0] >= bw || n2[1] >= bh) continue;
+                                const size_t w = size_t(n2[1]) * bw + n2[0];
+                                if (keep[w]) { touches = true; continue; }
+                                if (! seen[w] && node[w] >= 0 && own_k(G.cells[node[w]])) { seen[w] = 1; stack.push_back(int(w)); }
+                            }
+                        }
+                        if (touches && comp.size() <= max_cells) append(restore, comp);
+                    }
+                    for (int q : restore) keep[size_t(q)] = 1;
+                }
                 // UNLAYERED_MOD: along the top's outer rim (cells beside a column with no top surface near theirs), runs of
                 // rim cells that print layer k shorter than ~1.5 mm drop it (an opening of the rim run, radius 0.75 mm): a
                 // deeper layer reaches the outline along a stretch or not at all. A top's edge at a small angle to the grid crosses its rounded rim one column deeper every
@@ -2515,7 +2609,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 }
                 // Pieces left under the minimum go too: an island a few beads across printed as crumbs all the same.
                 {
-                    const size_t min_cells = size_t(std::ceil(thin_a / (G.g * G.g)));
+                    // (UNLAYERED_MOD: or a third of the top, if that is less: a small top is not left with one curved layer over planar
+                    // steps because all of it is under the minimum, Benchy's cabin arms, 20 mm2)
+                    const size_t n_top     = size_t(std::count_if(node.begin(), node.end(), [](int u) { return u >= 0; }));
+                    const size_t min_cells = std::min(size_t(std::ceil(thin_a / (G.g * G.g))), n_top / 3);
                     std::vector<char> seen(node.size(), 0);
                     std::vector<int>  comp, stack;
                     for (size_t s0 = 0; s0 < node.size(); ++ s0) {
@@ -4717,13 +4814,18 @@ ExPolygons nonplanar_held_above(const Layer &layer)
         auto it = g_np_cache.find(layer.object());
         if (it != g_np_cache.end()) cached = it->second;
     }
-    if (! cached || cached->held_above.empty())
+    if (! cached)
         return ExPolygons();
     const auto it = std::find(cached->layers.begin(), cached->layers.end(), &layer);
     if (it == cached->layers.end())
         return ExPolygons();
     const size_t l = size_t(it - cached->layers.begin());
-    return l < cached->held_above.size() ? union_ex(cached->held_above[l]) : ExPolygons();
+    ExPolygons out = l < cached->held_above.size() ? cached->held_above[l] : ExPolygons();
+    // UNLAYERED_MOD: what the layer above gave up to a curved top is covered too (by the curved layers): no one-wall top on the
+    // planar steps under them, which broke the walls up into steps of their own. NPTOP_NO_STEP_WALLS=1: off.
+    if (l + 1 < cached->cut.size() && ! cached->cut[l + 1].empty() && std::getenv("NPTOP_NO_STEP_WALLS") == nullptr)
+        append(out, intersection_ex(cached->cut[l + 1], cached->cover));
+    return out.empty() ? out : union_ex(out);
 }
 
 std::shared_ptr<const NonplanarZaaLimits> nonplanar_top_zaa_limits(const PrintObject &object)
