@@ -3229,7 +3229,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             real = union_ex(real);
         }
         p.real      = real;
+        static const int fp_dbg = std::getenv("NPTOP_DEBUG_FP_STEPS") ? std::atoi(std::getenv("NPTOP_DEBUG_FP_STEPS")) : -1;
+        auto fpa = [](const ExPolygons &e) { double a = 0; for (const ExPolygon &x : e) a += x.area(); return a * SCALING_FACTOR * SCALING_FACTOR; };
+        if (pid == fp_dbg)
+            std::fprintf(stderr, "npfp %d: tiles %.2f outline %.2f real %.2f reach %.2f\n", pid, fpa(tiles), fpa(outline), fpa(real), fpa(intersection_ex(reach_outline(tiles, outline, 1.5 * G.g), real)));
         p.footprint = smooth(opening_ex(intersection_ex(reach_outline(tiles, outline, 1.5 * G.g), real), float(scale_(0.5 * G.g))));
+        if (pid == fp_dbg) std::fprintf(stderr, "npfp %d: after open %.2f\n", pid, fpa(p.footprint));
         // Never over the cells of another top at about the same height (the next height band along a rim): growing to
         // the outline ran 0.4 mm along the rim's edges into the band printed before, 0.22 mm into it (0.1.9).
         {
@@ -3237,6 +3242,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             const ExPolygons others = cells_to_expolygons_smooth(G, [pid, lo, hi](const Cell &c) { return c.ok && c.patch >= 0 && c.patch != pid && c.s >= lo && c.s <= hi; });
             if (! others.empty())
                 p.footprint = diff_ex(p.footprint, others);
+        if (pid == fp_dbg) std::fprintf(stderr, "npfp %d: after others %.2f\n", pid, fpa(p.footprint));
             // UNLAYERED_MOD: the edge between the curved top and the planar layers as one smooth line (nonplanar_flex_angle,
             // nonplanar_smooth_boundaries). The cells are a 0.25 mm raster with its defects: a pinhole where one facet was a
             // touch too steep, a notch where a few columns fell to a speck of a top too small to keep, a spur along a
@@ -3281,14 +3287,30 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     fp = union_ex(opening_ex(fp, float(scale_(r_open))), intersection_ex(fp, core_ok));
                 fp = smooth(fp);
                 // (a top too thin to survive the opening keeps its own outline)
+                // UNLAYERED_MOD: and so does each part of it the opening would take to under half its area: a narrow ring (Benchy's
+                // stern tube, a rim 0.5-0.75 mm wide) went from 6 mm2 to a 0.1 mm2 speck in one orientation of the model, and its
+                // curved top was lost, while the same ring turned 90 degrees kept all of it.
+                if (! fp.empty() && std::getenv("NPTOP_NO_FP_KEEP") == nullptr) {
+                    ExPolygons keep_parts;
+                    for (const ExPolygon &part : p.footprint) {
+                        const double a0 = std::abs(part.area());
+                        double a1 = 0.;
+                        for (const ExPolygon &x : intersection_ex(fp, ExPolygons{ part })) a1 += std::abs(x.area());
+                        if (a1 < 0.5 * a0) keep_parts.push_back(part);
+                    }
+                    if (! keep_parts.empty())
+                        fp = union_ex(diff_ex(fp, offset_ex(keep_parts, float(scale_(0.01)))), keep_parts);
+                }
                 if (! fp.empty()) p.footprint = std::move(fp);
             }
         }
+        if (pid == fp_dbg) std::fprintf(stderr, "npfp %d: after flex %.2f\n", pid, fpa(p.footprint));
         if (P.smooth_bounds && std::getenv("NPTOP_NO_SHARPEN") == nullptr) {
             const ExPolygons keep = offset_ex(cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch >= 0 && c.patch != pid; }), float(scale_(1.)));
             ExPolygons sh = sharpen_corners(p.footprint, keep);
             if (! sh.empty()) p.footprint = std::move(sh);
         }
+        if (pid == fp_dbg) std::fprintf(stderr, "npfp %d: after sharpen %.2f\n", pid, fpa(p.footprint));
         // UNLAYERED_MOD: full depth: where the top ends at cells the head cannot reach (beside something taller), its edge followed
         // their 0.25 mm squares; smoothed there, the outline along the model's side stays.
         if (! by_height.empty() && std::getenv("NPTOP_NO_BLOCK_SMOOTH") == nullptr && ! p.footprint.empty()) {
@@ -3722,7 +3744,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     };
 
     // mm3 / width / height > 0 override the flow (ironing).
-    struct Job { Points pts; int k; ExtrusionRole role; const Flow *flow; double flow_scale; bool closed; double mm3 = 0.; float width = 0.f; float height = 0.f; bool gap = false; };
+    // melt0 / melt1: mm at the start / end that run on over a top printed earlier, at melt flow (see "melt" below).
+    struct Job { Points pts; int k; ExtrusionRole role; const Flow *flow; double flow_scale; bool closed; double mm3 = 0.; float width = 0.f; float height = 0.f; bool gap = false;
+                 double melt0 = 0.; double melt1 = 0.; };
     std::vector<std::pair<LayerRegion *, std::unique_ptr<ExtrusionEntityCollection>>> shells;
     std::vector<int> shell_pid; // the top of each entry in shells
     struct Piece { int l; size_t region; int k; double host_z; std::unique_ptr<ExtrusionPath> path; };
@@ -3730,6 +3754,47 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     std::vector<Piece> pieces; // lines of curved layers that print by their height (see "print times")
     std::vector<std::pair<LayerRegion *, std::unique_ptr<ExtrusionEntityCollection>>> early; // curved layers printed before their top's host (staggered)
     std::vector<ExPolygons> patch_cover(patches.size()); // per top: what its top curved layer covers
+
+    // UNLAYERED_MOD: joins. Where two tops meet at the same height (one surface cut in two because they print at different
+    // times), neither puts walls along the cut: walls and fill are laid out over both as one surface and cut there, so the
+    // lines of the earlier top run up to the cut and the later top carries them on. join_near[pid]: the other tops' columns
+    // beside this top's, at its surface height (within half a layer). Walls stay where the two surfaces are not one.
+    // NPTOP_NO_JOIN=1: every top closes its own walls, as before.
+    static const bool no_join = std::getenv("NPTOP_NO_JOIN") != nullptr;
+    std::vector<ExPolygons> join_near(patches.size());
+    if (! no_join) {
+        std::vector<std::vector<char>> jn(patches.size());
+        const double tol = 0.5 * P.h + 0.05;
+        for (int b = 0; b < G.ny; ++ b)
+            for (int a = 0; a < G.nx; ++ a)
+                for (int u = G.first(a, b); u < G.last(a, b); ++ u) {
+                    const Cell &c = G.cells[u];
+                    if (! c.ok || c.patch < 0) continue;
+                    // a node of a shingled seam is printed by two tops: its own (layers under kmax) and the later one
+                    const int own[2] = { c.patch, cov_of[size_t(u)] };
+                    for (int oa : own) {
+                        if (oa < 0 || patches[size_t(oa)].outer.empty()) continue;
+                        auto mark = [&](int v) {
+                            std::vector<char> &m = jn[size_t(oa)];
+                            if (m.empty()) m.assign(G.cells.size(), 0);
+                            m[size_t(v)] = 1;
+                        };
+                        if (own[1] >= 0 && own[0] != own[1]) mark(u);
+                        for (int db = -1; db <= 1; ++ db)
+                            for (int da = -1; da <= 1; ++ da) {
+                                if ((da == 0 && db == 0) || ! G.inside(a + da, b + db)) continue;
+                                for (int v = G.first(a + da, b + db); v < G.last(a + da, b + db); ++ v) {
+                                    const Cell &d = G.cells[v];
+                                    if (! d.ok || d.patch < 0 || std::abs(d.s - c.s) > tol) continue;
+                                    if (d.patch != oa || (cov_of[size_t(v)] >= 0 && cov_of[size_t(v)] != oa)) mark(v);
+                                }
+                            }
+                    }
+                }
+        for (size_t q = 0; q < patches.size(); ++ q)
+            if (! jn[q].empty())
+                join_near[q] = cells_to_expolygons(G, [&](const Cell &c) { return jn[q][size_t(&c - G.cells.data())] != 0; });
+    }
 
     for (const Patch &p : patches) {
         if (p.outer.empty())
@@ -3798,11 +3863,70 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // A deeper curved layer ends early where the kmin ramp starts; that edge runs across the inside of the
         // surface, and loops along it showed through the top layer as a diagonal band of inner wall.
         std::vector<ExPolygons> outers(size_t(P.n), p.outer), wall_bands;
+        // Joins (see join_near): per curved layer, the strip of the other tops' same layer just across a cut (joined), this
+        // layer laid out with it (whole), and where this top's lines end (clip: its own footprint, a little past the cut).
+        std::vector<ExPolygons> joined(size_t(P.n)), whole(size_t(P.n)), clip(size_t(P.n)), joined_earlier(size_t(P.n));
+        static const double join_ov = [] { const char *e = std::getenv("NPTOP_JOIN_OV"); return e ? std::atof(e) : 0.04; }();
+        if (! join_near[size_t(pid)].empty()) {
+            const ExPolygons near = offset_ex(join_near[size_t(pid)], float(scale_(2.)));
+            for (int k = 0; k < P.n; ++ k) {
+                const ExPolygons &own = p.layer_footprint[size_t(k)];
+                if (own.empty()) continue;
+                ExPolygons j, je;
+                for (const Patch &q : patches)
+                    if (&q != &p && ! q.outer.empty() && size_t(k) < q.layer_footprint.size()) {
+                        ExPolygons qa = intersection_ex(q.layer_footprint[size_t(k)], near);
+                        if (q.host_ref < p.host_ref - 1e-6) append(je, qa);
+                        append(j, std::move(qa));
+                    }
+                if (j.empty()) continue;
+                j = diff_ex(union_ex(j), own);
+                const ExPolygons touch = offset_ex(own, float(scale_(0.06)));
+                j.erase(std::remove_if(j.begin(), j.end(), [&](const ExPolygon &e) { return intersection_ex(ExPolygons{ e }, touch).empty(); }), j.end());
+                j = opening_ex(j, float(scale_(0.3))); // narrower than about a line and a half: no surface to carry lines on into
+                // a crumb of another top (under 1 mm2) is no surface to carry lines on into
+                j.erase(std::remove_if(j.begin(), j.end(), [](const ExPolygon &e) { return std::abs(e.area()) < scale_(1.) * scale_(1.); }), j.end());
+                if (j.empty()) continue;
+                joined[size_t(k)] = j;
+                if (const char *dj = std::getenv("NPTOP_DEBUG_JOIN")) {
+                    double qx = 0, qy = 0;
+                    if (std::sscanf(dj, "%lf,%lf", &qx, &qy) == 2) {
+                        const BoundingBox qb(Point::new_scale(qx - 1.5, qy - 1.5), Point::new_scale(qx + 1.5, qy + 1.5));
+                        auto dump = [&](const char *nm, const ExPolygons &es) {
+                            for (const ExPolygon &e : es) {
+                                if (! get_extents(e).overlap(qb)) continue;
+                                std::fprintf(stderr, "npj top %d k %d %s:", pid, k, nm);
+                                for (const Point &pt : e.contour.points) std::fprintf(stderr, " %.2f,%.2f", unscale<double>(pt.x()), unscale<double>(pt.y()));
+                                for (const Polygon &h : e.holes) { std::fprintf(stderr, " |"); for (const Point &pt : h.points) std::fprintf(stderr, " %.2f,%.2f", unscale<double>(pt.x()), unscale<double>(pt.y())); }
+                                std::fprintf(stderr, "\n");
+                            }
+                        };
+                        dump("own", own); dump("joined", j);
+                        for (const Patch &q : patches) if (&q != &p && size_t(k) < q.layer_footprint.size()) { char nm[32]; std::snprintf(nm, 32, "fp%d", int(&q - patches.data())); dump(nm, q.layer_footprint[size_t(k)]); }
+                    }
+                }
+                if (! je.empty()) joined_earlier[size_t(k)] = intersection_ex(union_ex(je), j);
+                if (std::getenv("NPTOP_DEBUG") != nullptr)
+                    for (const ExPolygon &e : j) {
+                        const BoundingBox eb = get_extents(e);
+                        std::fprintf(stderr, "np join top %d layer %d: %.2f mm2 at %.1f,%.1f..%.1f,%.1f\n", pid, k, std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR,
+                                     unscale<double>(eb.min.x()), unscale<double>(eb.min.y()), unscale<double>(eb.max.x()), unscale<double>(eb.max.y()));
+                    }
+                whole[size_t(k)]  = closing_ex(union_ex(own, j), float(scale_(0.07)));
+                // a pinhole where the two outlines miss each other (a 0.2 mm bite at the end of a shingled strip) is no hole: its
+                // walls, inset, made a 2 mm loop in the middle of the surface
+                for (ExPolygon &e : whole[size_t(k)])
+                    e.holes.erase(std::remove_if(e.holes.begin(), e.holes.end(), [](const Polygon &h) { return std::abs(h.area()) < scale_(1.) * scale_(1.) * 0.5; }), e.holes.end());
+                clip[size_t(k)]   = union_ex(own, intersection_ex(offset_ex(own, float(scale_(join_ov))), offset_ex(j, float(scale_(0.02)))));
+            }
+        }
         for (int k = 0; k < P.n; ++ k) {
             if (! p.runout.empty() && ! p.runout[size_t(k)].empty()) {
                 append(outers[size_t(k)], p.runout[size_t(k)]);
                 outers[size_t(k)] = closing_ex(outers[size_t(k)], float(scale_(0.07)));
             }
+            if (! joined[size_t(k)].empty())
+                outers[size_t(k)] = closing_ex(union_ex(outers[size_t(k)], joined[size_t(k)]), float(scale_(0.07)));
             wall_bands.push_back(diff_ex(offset_ex(outers[size_t(k)], float(scale_(0.05))),
                                          offset_ex(outers[size_t(k)], -float(loop_offset.back() + 0.75 * perim_flow.scaled_spacing()))));
         }
@@ -3821,37 +3945,62 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         try {
             for (int k = 0; k < P.n; ++ k) {
                 const bool top = k == P.n - 1;
+                const bool       join = ! joined[size_t(k)].empty();
+                const ExPolygons &lay = join ? whole[size_t(k)] : p.layer_footprint[k];
                 for (int li = 0; li < n_loops; ++ li) {
-                    const ExPolygons    loops = offset_ex(p.layer_footprint[k], -float(loop_offset[li]));
+                    const ExPolygons    loops = offset_ex(lay, -float(loop_offset[li]));
                     const ExtrusionRole role  = li == 0 ? erExternalPerimeter : erPerimeter;
                     const Flow         *lf    = li == 0 ? &ext_flow : &perim_flow;
                     auto add_loop = [&](const Polygon &poly) {
-                        if (top) { jobs.push_back({ poly.points, k, role, lf, 1., true }); return; }
                         Polyline closed(poly.points);
                         closed.points.push_back(poly.points.front());
-                        Polylines kept = intersection_pl(Polylines{ closed }, wall_bands[size_t(k)]);
+                        if (top && ! join) { jobs.push_back({ poly.points, k, role, lf, 1., true }); top_loop_lines.push_back(closed); return; }
+                        Polylines kept = Polylines{ closed };
+                        if (join) kept = intersection_pl(kept, clip[size_t(k)]);
+                        if (! top) kept = intersection_pl(kept, wall_bands[size_t(k)]);
+                        if (top) {
+                            if (kept.size() == 1 && std::abs(kept.front().length() - closed.length()) < scale_(0.01)) {
+                                jobs.push_back({ poly.points, k, role, lf, 1., true });
+                                top_loop_lines.push_back(closed);
+                                return;
+                            }
+                            for (Polyline &pl : kept)
+                                if (pl.length() > scale_(0.2)) {
+                                    jobs.push_back({ pl.points, k, role, lf, 1., false });
+                                    top_loop_lines.push_back(pl);
+                                }
+                            return;
+                        }
                         if (kept.size() == 1 && std::abs(kept.front().length() - closed.length()) < scale_(0.01)) {
                             jobs.push_back({ poly.points, k, role, lf, 1., true });
                             return;
                         }
                         for (Polyline &pl : kept)
-                            if (pl.length() > scale_(0.8))
+                            if (pl.length() > scale_(join ? 0.2 : 0.8))
                                 jobs.push_back({ pl.points, k, role, lf, 1., false });
                     };
                     for (const ExPolygon &ex : loops) {
                         add_loop(ex.contour);
                         for (const Polygon &hole : ex.holes)
                             add_loop(hole);
-                        if (top) {
-                            Polyline c(ex.contour.points); c.points.push_back(ex.contour.points.front()); top_loop_lines.push_back(c);
-                            for (const Polygon &hole : ex.holes) { Polyline hl(hole.points); hl.points.push_back(hole.points.front()); top_loop_lines.push_back(hl); }
-                        }
                     }
                 }
                 const Flow      &flow      = top ? top_flow : solid_flow;
                 // Inside the wall band the fill stops at the last loop; at an inner (kmin ramp) edge it runs to the edge.
-                const ExPolygons fill_area = top ? offset_ex(p.layer_footprint[k], -fill_inset_for(flow)) :
-                    intersection_ex(offset_ex(p.layer_footprint[k], -float(0.5 * flow.scaled_spacing())), offset_ex(outers[size_t(k)], -fill_inset_for(flow)));
+                // UNLAYERED_MOD: a deeper layer's edge without walls (where it ends early on the kmin ramp, or a cut where another
+                // top carries it on) gets open line ends, not the fill's turns: the fill is laid out past that edge and cut back
+                // to it (line_clip). The turns stay only at the walls. NPTOP_FILL_TURNS=1: the fill turns at every edge, as before.
+                static const bool fill_turns = std::getenv("NPTOP_FILL_TURNS") != nullptr;
+                const bool open_ends = ! top && ! fill_turns;
+                const ExPolygons fill_area = top ? offset_ex(lay, -fill_inset_for(flow)) :
+                    intersection_ex(open_ends ? offset_ex(lay, float(scale_(1.))) : offset_ex(lay, -float(0.5 * flow.scaled_spacing())),
+                                    offset_ex(outers[size_t(k)], -fill_inset_for(flow)));
+                ExPolygons line_clip;
+                if (open_ends) {
+                    line_clip = offset_ex(p.layer_footprint[k], -float(0.5 * flow.scaled_spacing()));
+                    if (join) line_clip = union_ex(line_clip, intersection_ex(clip[size_t(k)], offset_ex(joined[size_t(k)], float(scale_(1.)))));
+                } else if (join)
+                    line_clip = clip[size_t(k)];
                 const double     angle     = top_angle + (((P.n - 1 - k) % 2) ? 90. : 0.);
                 for (const ExPolygon &ex : fill_area) {
                     Polylines lines;
@@ -3873,6 +4022,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         try { lines = f->fill_surface(&s, fp); } catch (const Slic3r::CriticalException &) { lines.clear(); }
                         if (! lines.empty())
                             break;
+                    }
+                    if (open_ends || join) {
+                        lines = intersection_pl(lines, line_clip);
+                        lines.erase(std::remove_if(lines.begin(), lines.end(), [](const Polyline &pl) { return pl.length() < scale_(0.15); }), lines.end());
                     }
                     for (const Polyline &pl : lines) {
                         jobs.push_back({ pl.points, k, top ? erTopSolidInfill : erSolidInfill, &flow, top ? top_flow_scale : 1., false });
@@ -3902,6 +4055,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                             append(beads, offset(Polylines{ pl }, float(0.5 * job.flow->scaled_width())));
                         }
                 ExPolygons gap_area = diff_ex(top ? p.footprint : p.layer_footprint[k], union_(beads));
+                if (! joined[size_t(k)].empty())
+                    gap_area = diff_ex(gap_area, offset_ex(joined[size_t(k)], float(gflow.scaled_width())));
                 // A deeper layer ends early on the clearance ramp, where the planar part stands higher: its gap fill keeps a
                 // bead away from that edge (it ran 0.12 mm under Benchy's planar wall there).
                 if (! top)
@@ -3924,6 +4079,34 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     }
                 }
             }
+            // UNLAYERED_MOD: melt. Where a line of this top ends at a cut against a top printed earlier, the nozzle runs on over
+            // the earlier top's line ends for melt_len at the surface, at a tenth of the flow, and melts the two together (both
+            // ends of a line, walls and fill). NPTOP_NO_MELT=1: off; NPTOP_MELT_LEN / NPTOP_MELT_FLOW: length (mm) and flow.
+            static const bool   no_melt   = std::getenv("NPTOP_NO_MELT") != nullptr;
+            static const double melt_len  = [] { const char *e = std::getenv("NPTOP_MELT_LEN"); return e ? std::atof(e) : 0.4; }();
+            if (! no_melt && melt_len > 0.)
+                for (Job &job : jobs) {
+                    const ExPolygons &je = joined_earlier[size_t(job.k)];
+                    if (je.empty() || job.closed || job.gap || job.pts.size() < 2 || job.role == erIroning) continue;
+                    const ExPolygons inside = offset_ex(je, float(scale_(0.02)));
+                    auto run_on = [&](const Point &end, const Point &prev) -> Point {
+                        const Vec2d e = unscale(end), d0 = e - unscale(prev);
+                        if (d0.norm() < 1e-4) return end;
+                        const Vec2d d = d0.normalized();
+                        // the end lies on the cut, and the line carries on into the earlier top
+                        for (double L = melt_len; L > 0.15; L -= 0.1) {
+                            bool in = true;
+                            for (double t : { 0.1, 0.5 * L, L })
+                                in = in && std::any_of(inside.begin(), inside.end(), [&](const ExPolygon &x) { return x.contains(Point::new_scale(e + d * t)); });
+                            if (in) return Point::new_scale(e + d * L);
+                        }
+                        return end;
+                    };
+                    const Point a = run_on(job.pts.front(), job.pts[1]);
+                    const Point b = run_on(job.pts.back(), job.pts[job.pts.size() - 2]);
+                    if (a != job.pts.front()) { job.melt0 = unscale<double>((a - job.pts.front()).cast<double>().norm()); job.pts.insert(job.pts.begin(), a); }
+                    if (b != job.pts.back())  { job.melt1 = unscale<double>((b - job.pts.back()).cast<double>().norm()); job.pts.push_back(b); }
+                }
         } catch (const Slic3r::CriticalException &ex) {
             BOOST_LOG_TRIVIAL(error) << "Nonplanar layers: the band of the curved top printed at z " << hz << " failed to fill ("
                                      << ex.what() << "); it is dropped and the planar top surface is kept there.";
@@ -4424,13 +4607,24 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     size_t w1 = w0 + 1;
                     while (w1 < rb - ra && when[w1] == when[w0]) ++ w1;
                     const int piece_slot = when[w0];
+                    const size_t g0 = ra + w0; // the piece's first sample in xy_all
                     const std::vector<Vec2d>  xy(xy_all.begin() + ra + w0, xy_all.begin() + ra + w1 + 1);
                     const std::vector<double> z(z_all.begin() + ra + w0, z_all.begin() + ra + w1 + 1);
                     w0 = w1;
                     // Constant flow (metering the first layer is complicated for very little gain). The planar
                     // part is the model sliced as if its top were T lower, so the gap under the first curved layer is one
                     // layer on average (h/2 .. 3h/2).
-                    auto seg_ratio = [](size_t) { return 1.; };
+                    static const double melt_flow = [] { const char *e = std::getenv("NPTOP_MELT_FLOW"); return e ? std::atof(e) : 0.1; }();
+                    std::vector<double> s_all;
+                    if (job.melt0 > 0. || job.melt1 > 0.) {
+                        s_all.assign(xy_all.size(), 0.);
+                        for (size_t i = 1; i < xy_all.size(); ++ i) s_all[i] = s_all[i - 1] + (xy_all[i] - xy_all[i - 1]).norm();
+                    }
+                    auto seg_ratio = [&](size_t i) {
+                        if (s_all.empty()) return 1.;
+                        const double m = 0.5 * (s_all[g0 + i] + s_all[g0 + i + 1]);
+                        return (m < job.melt0 || m > s_all.back() - job.melt1) ? melt_flow : 1.;
+                    };
                     // Vertices + per-segment flow; a vertex is dropped only if every sample its chord replaces
                     // stays within kCollinearTol and the flow on both sides agrees within kFlowStep.
                     std::vector<Vec3d> run{ Vec3d(xy[0].x(), xy[0].y(), z[0]) };
