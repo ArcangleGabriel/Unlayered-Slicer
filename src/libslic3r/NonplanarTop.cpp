@@ -52,6 +52,8 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <set>
+#include <numeric>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -63,6 +65,7 @@ void (*nonplanar_top_band_test_hook)() = nullptr;
 namespace {
 
 constexpr double kFlatSlopeDeg = 0.5;   // a max angle below this is "planar only"
+constexpr double kPieceLen     = 1.5;   // mm, pieces of a curved line that print by height are brought to this length where they can be
 constexpr double kResample     = 0.15;  // mm between lifted samples
 constexpr double kCollinearTol = 0.005; // mm, collinear merge of lifted samples
 constexpr double kFlowStep     = 0.03;  // a new first-layer piece when flow drifts by this much
@@ -164,6 +167,10 @@ struct Patch
     ExPolygons outer;            // everything any curved layer of this top covers (walls run along its edge)
     std::vector<ExPolygons> handoff; // per curved layer k: where the neighbouring band prints layer k instead
     double     smin_lift = 0;    // lowest surface under any of its curved paths
+    // Run-out past a downhill edge (see "run-out" in np_build): per curved layer its area there, and the whole areas with the
+    // height of the top carried on over them.
+    std::vector<ExPolygons>                    runout;
+    std::vector<std::pair<double, ExPolygons>> runout_cut;
     ExPolygons real;             // the top's real outline (slices of the highest layers under it, near its cells)
 };
 
@@ -251,7 +258,12 @@ ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const 
 // printed separately) is moved to the Gaussian average (sigma, along the outline) of its neighbours; points on a fixed
 // edge stay, so the smoothed edge still meets them. A staircase becomes the line through it; a corner of the cut is
 // rounded by about sigma (0.9 mm: the deck front's jumps are up to 1 mm apart).
-static ExPolygons smooth_free_edges(const ExPolygons &area, const AABBTreeLines::LinesDistancer<Line> &fixed, double sigma)
+// `snap`: an edge within 0.12 mm of these lines (the curved tops' outlines) is theirs: it is put on them and stays. Towards
+// a point that stays the window shrinks with the distance, the same on both sides: a straight edge is straight to its end
+// (it bent round the corner there by up to 0.3 mm: a wall printed into the curved layers' end at one corner of Benchy's rim,
+// a gap at the other).
+static ExPolygons smooth_free_edges(const ExPolygons &area, const AABBTreeLines::LinesDistancer<Line> &fixed, double sigma,
+                                    const AABBTreeLines::LinesDistancer<Line> *snap = nullptr)
 {
     if (sigma <= 0 || area.empty()) return area;
     const double step = 0.1, tol = 0.03;
@@ -271,12 +283,21 @@ static ExPolygons smooth_free_edges(const ExPolygons &area, const AABBTreeLines:
         const size_t m = pts.size();
         if (m < 3) return poly;
         std::vector<char> fx(m);
-        bool any_free = false;
+        bool any_free = false, any_snap = false;
         for (size_t i = 0; i < m; ++ i) {
             fx[i] = fixed.distance_from_lines<false>(pts[i]) < scale_(tol);
+            if (! fx[i] && snap != nullptr) {
+                const auto [dist, idx, np] = snap->distance_from_lines_extra<false>(pts[i]);
+                if (dist < scale_(0.12)) { pts[i] = np.template cast<coord_t>(); fx[i] = 2; any_snap = true; }
+            }
             any_free |= ! fx[i];
         }
-        if (! any_free) return poly;
+        if (! any_free && ! any_snap) return poly;
+        std::vector<int> half(m, int(m)); // samples to the nearest point that stays
+        for (int pass = 0; pass < 2; ++ pass)
+            for (size_t i = 0; i < m; ++ i) half[i] = fx[i] ? 0 : std::min(half[i], half[(i + m - 1) % m] + 1);
+        for (int pass = 0; pass < 2; ++ pass)
+            for (size_t i = m; i -- > 0;) half[i] = fx[i] ? 0 : std::min(half[i], half[(i + 1) % m] + 1);
         // a window longer than the loop would wrap onto itself
         const int Wl = std::min(W, int(m / 2) - 1);
         if (Wl < 1) return poly;
@@ -285,7 +306,8 @@ static ExPolygons smooth_free_edges(const ExPolygons &area, const AABBTreeLines:
             for (size_t i = 0; i < m; ++ i) {
                 if (fx[i]) { o[i] = in[i]; continue; }
                 Vec2d acc = Vec2d::Zero(); double ws = 0;
-                for (int d = -Wl; d <= Wl; ++ d) {
+                const int Wi = std::min(Wl, half[i]);
+                for (int d = -Wi; d <= Wi; ++ d) {
                     acc += w[size_t(d + W)] * in[(i + 2 * m + size_t(d)) % m];
                     ws  += w[size_t(d + W)];
                 }
@@ -1240,7 +1262,16 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         if (! G.inside(a + di, b + dj)) continue;
                         const size_t q = size_t((b + dj) * G.nx + a + di);
                         if (! std::isnan(fit[q])) vfield[q] = fit[q];
-                        else if (G.cnt[q] > 0 && G.cells[G.head[q]].ok) vfield[q] = G.cells[G.head[q]].s;
+                        else {
+                            // (UNLAYERED_MOD: the column's surface at the plane's height, not its highest one: along the feature's wall
+                            // that is somewhere up the feature, and the first rounds of Benchy's chimney stood 0.5 mm over the roof)
+                            const double tol = G.g * std::hypot(double(di), double(dj)) * std::tan(P.max_angle * M_PI / 180.) + 0.1;
+                            double best = tol;
+                            for (int v = G.head[q]; v < G.head[q] + G.cnt[q]; ++ v) {
+                                const Cell &t = G.cells[size_t(v)];
+                                if (t.ok && ! t.virt && std::abs(double(t.s) - double(ad.s)) < best) { best = std::abs(double(t.s) - double(ad.s)); vfield[q] = t.s; }
+                            }
+                        }
                     }
             }
             if (std::getenv("NPTOP_DEBUG") != nullptr)
@@ -1484,6 +1515,29 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     double clr_ms = 0.; size_t clr_calls = 0, clr_passes = 0;
     // UNLAYERED_MOD: (set once the tops and their hosts are settled, see "edge depth") a top's own shoulder counts as cut with it.
     bool own_shoulder = false;
+    // UNLAYERED_MOD: full depth (see "print times"): by_height[k][u]: curved layer k of node u prints by its height, not with
+    // the rest of its layer. slots: the planar layers after which such pieces print. Empty: off.
+    std::vector<std::vector<char>> by_height;
+    // may_early[k][u]: a piece of layer k may be lengthened over node u: the layer under it is early a tip's reach all around.
+    std::vector<std::vector<char>> may_early;
+    std::vector<int>               slots;
+    // The slot of a curved line at height z: the last one whose planar layers stand at most the clearance over it.
+    auto slot_at = [&](double z) {
+        int r = -1;
+        for (int l : slots) {
+            if (layers[size_t(l)]->print_z > z + 0.5 * P.h + 0.05 + 1e-6) break;
+            r = l;
+        }
+        return r;
+    };
+    // UNLAYERED_MOD: (staggered tops, see "edge depth") per top and curved layer k, the layer it prints at; empty: all at the host.
+    std::vector<std::vector<int>> stagger;
+    auto k_layer = [&](int pid, int k) { return stagger.empty() || stagger[size_t(pid)].empty() ? patches[size_t(pid)].host : stagger[size_t(pid)][size_t(k)]; };
+    // ... and the planar height then (the top's host_ref for a layer printed at its host).
+    auto k_ref = [&](int pid, int k) {
+        const int l = k_layer(pid, k);
+        return l == patches[size_t(pid)].host ? patches[size_t(pid)].host_ref : double(layers[size_t(l)]->print_z);
+    };
     // Height of a column's surface node q that is on no top, at host H under curved layer k, when it is the shoulder of a top
     // printing at H: a column beside that top's cells, at most a hair over them, too steep to be on the top itself (the rounded
     // edge of a rim or a roof). It lies inside the top's footprint and is cut to the depth of the shallowest cell beside it.
@@ -1509,7 +1563,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // pass[k][node]: curved layer k clears at that node (pass_cov: printed by the top it is handed over to). Kept between
     // calls: a warm call (after the shingle) starts from the settled state and only redoes the hosts near what changed.
     std::vector<std::vector<char>> pass, pass_cov;
-    auto clearance = [&](const std::vector<int> *warm_changed) {
+    const bool debug_seeds = std::getenv("NPTOP_DEBUG_SEEDS") != nullptr;
+    auto clearance = [&](const std::vector<int> *warm_changed, bool look_only = false) {
         bool warm = warm_changed != nullptr;
         const auto    t_clr0   = std::chrono::steady_clock::now();
         ++ clr_calls;
@@ -1592,6 +1647,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     continue;
                 for (int k = 0; k < P.n; ++ k) {
                     ++ clr_passes;
+                    // the planar height when this host's tops print layer k (staggered tops: all tops of a host alike)
+                    double Hk = H;
+                    if (! stagger.empty())
+                        for (size_t pid = 0; pid < patches.size(); ++ pid)
+                            if (patches[pid].host_ref == H) { Hk = k_ref(int(pid), k); break; }
                     tbb::parallel_for(tbb::blocked_range<int>(bx.b0, bx.b1 + 1), [&](const tbb::blocked_range<int> &rb) {
                         for (int bb = rb.begin(); bb < rb.end(); ++ bb)
                         for (int aa = bx.a0; aa <= bx.a1; ++ aa) {
@@ -1599,7 +1659,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                             float t = kNone, rl = kNone;
                             for (int u = G.head[ci]; u < G.head[ci] + G.cnt[ci]; ++ u) {
                                 const Cell &q = G.cells[u];
-                                if (! q.hit || double(q.bot) >= H - 1e-6)
+                                if (! q.hit || double(q.bot) >= Hk - 1e-6)
                                     continue; // nothing of this span is printed yet
                                 if (q.on_top && virt_of[ci] >= 0) {
                                     // a feature on a carried-on top: printed after that top (np_underfill)
@@ -1632,6 +1692,17 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                         // by the surface's own rise across the tip face.
                                         rl = std::max(rl, float(v - q.s));
                                         t  = std::max(t, float(v - P.tip_r * std::tan(std::min(double(q.slope), P.max_angle) * M_PI / 180.)));
+                                    } else if (! stagger.empty()) {
+                                        // another top, staggered or not: its curved layers printed by now, or its planar part so far
+                                        int jt = -1;
+                                        for (int j = q.kmin; j < P.n; ++ j) {
+                                            const int    pj = j < q.kmax || cb < 0 ? q.patch : cb;
+                                            if (j >= q.kmax && cb < 0) break;
+                                            const double hj = k_ref(pj, j);
+                                            if (hj < Hk - 1e-6 || (std::abs(hj - Hk) <= 1e-6 && patches[size_t(pj)].host_ref < H)) jt = j;
+                                        }
+                                        t = std::max(t, float(jt >= 0 ? double(q.s) - (P.n - 1 - jt) * P.h :
+                                                              std::min({ double(q.s) - (P.n - q.kmin) * P.h + 0.5 * P.h, Hk, cap })));
                                     } else if (hr < H)
                                         // a top printed earlier: its whole shell (less what a later top prints there)
                                         t = std::max(t, float(cb >= 0 && hb < H ? double(q.s) : double(q.s) - (P.n - q.kmax) * P.h));
@@ -1640,7 +1711,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                         // into the roof's top counted as standing at H where the wall beside it was held)
                                         t = std::max(t, float(std::min({ double(q.s) - (P.n - q.kmin) * P.h + 0.5 * P.h, H, cap })));
                                 } else
-                                    t = std::max(t, float(std::min({ double(q.s) + 0.5 * P.h, H, cap, own_shoulder && ! q.ok ? shoulder_top(q, H, k) : 1e30 })));
+                                    t = std::max(t, float(std::min({ double(q.s) + 0.5 * P.h, Hk, cap, own_shoulder && ! q.ok ? shoulder_top(q, H, k) : 1e30 })));
                             }
                             top[ci] = t;
                             rel[ci] = rl;
@@ -1707,7 +1778,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         const bool   ok  = hi - tip <= (k == P.n - 1 ? allow_top : allow);
                         if (own) pass[k][u] = k >= c.kmax || ok; // layers from kmax up are another top's
                         if (cov) pass_cov[k][u] = ok;
-                        if (probe_node == int(u)) {
+                        // NPTOP_DEBUG_SEEDS=1: the cells that lose a curved layer first in the edge depth pass, and to what
+                        const bool seed = debug_seeds && own_shoulder && sweep == 0 && own && k < P.n - 1 && ! ok && k < c.kmax;
+                        if (seed) std::fprintf(stderr, "np seed top %d x %.3f y %.3f\n", c.patch, G.cx(G.ci(c)), G.cy(G.cj(c)));
+                        if (probe_node == int(u) || seed) {
                             std::fprintf(stderr, "np probe node %zu sweep %d H %.3f k %d: s %.3f tip %.3f dil %.3f flat %.3f top %.3f rel %.3f kmin %d kmax %d cov %d -> %d\n", u, sweep, H, k,
                                          c.s, tip, dil[c.col], flat[c.col], top[c.col], flat_rel[c.col], c.kmin, c.kmax, int(cov), int(ok));
                             // the column the cone comes from (Euclidean approximation)
@@ -1724,6 +1798,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     }
                 }
             }
+            if (look_only) break; // pass / pass_cov hold the answer for the cells as they are
             std::vector<int> changed;
             for (size_t u = 0; u < NN; ++ u) {
                 Cell &c = G.cells[u];
@@ -2337,6 +2412,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // handed-over layer that collides goes back.
     const auto t_patches = std::chrono::steady_clock::now();
     size_t n_shingled = 0;
+    std::vector<int> cov_want(NN, -1), kmax_want(NN, P.n); // the strip before the clearance gave layers back (see "print times")
     {
         const double     step   = P.tip_r + G.g;
         const double     kStrip = (P.n - 1) * step;
@@ -2371,8 +2447,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             const int kt = std::clamp(int(std::ceil(best / step - 1e-9)), 1, P.n);
             if (kt >= P.n)
                 continue;
-            cov_of[u] = bp;
-            a.kmax    = kt;
+            cov_of[u] = cov_want[u]  = bp;
+            a.kmax    = kmax_want[u] = kt;
             ++ n_shingled;
         }
         if (n_shingled > 0) {
@@ -2431,14 +2507,283 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (c.ok && c.patch >= 0 && c.kmin > 0 && c.kmin < P.n) { c.kmin = 0; redo.push_back(int(u)); }
         }
         own_shoulder = true;
+        // UNLAYERED_MOD: staggered tops. The curved layers of a top no longer all print at its host, after the planar layers
+        // beside it have reached its highest point: each prints as soon as they reach that layer's own highest point. The wall a
+        // rim runs into stood up to a top shell's thickness over the rim's lower layers, which then stopped short of it, one
+        // curved layer over planar steps (the ends of Benchy's side rims, the cabin arms against the bow rim). The planar
+        // layers that follow always print above the curved layers there already. The top layer stays at the host (held islands
+        // and all that follows the top hang on it). Not for a top with a side trip or one carried on under a feature.
+        // NPTOP_NO_STAGGER=1: off.
+        if (std::getenv("NPTOP_NO_STAGGER") == nullptr) {
+            std::vector<char> plain(patches.size(), 1);
+            for (size_t pid = 0; pid < patches.size(); ++ pid)
+                if (patches[pid].cut_host != patches[pid].host) plain[pid] = 0;
+            for (int v : virt_of)
+                if (v >= 0 && G.cells[size_t(v)].patch >= 0) plain[size_t(G.cells[size_t(v)].patch)] = 0;
+            std::vector<std::vector<int>> st(patches.size());
+            bool any_st = false;
+            for (size_t pid = 0; pid < patches.size(); ++ pid) {
+                // (the tops of one host share one schedule)
+                double smax = -1e30;
+                bool   ok   = true;
+                for (size_t q = 0; q < patches.size(); ++ q)
+                    if (patches[q].host_ref == patches[pid].host_ref) { smax = std::max(smax, patches[q].smax); ok = ok && plain[q]; }
+                if (! ok) continue;
+                std::vector<int> ls(size_t(P.n), patches[pid].host);
+                for (int k = P.n - 2; k >= 0; -- k) {
+                    const double zk = smax - (P.n - 1 - k) * P.h; // the layer's highest point
+                    int l = ls[size_t(k) + 1];
+                    // the first layer after which the next planar one passes above it: the walls beside are never ahead of it,
+                    // and the planar part under it (up to zk - h / 2) is done
+                    while (l > 0 && layers[size_t(l)]->print_z >= zk - 0.01) -- l;
+                    ls[size_t(k)] = l;
+                }
+                any_st = any_st || ls.front() < patches[pid].host;
+                st[pid] = std::move(ls);
+            }
+            if (any_st) stagger = std::move(st);
+        }
+        // UNLAYERED_MOD: print times. Every cell takes all the curved layers. A curved layer used to print in one go, and wherever a
+        // wall beside it stood too high by then (the low part of a slope, for which there is no right moment) the cells took
+        // fewer layers, one curved layer over planar steps. Now only the time changes: where curved layer k does not clear when
+        // the rest of it prints, its lines print by their height, right after the planar layers that reach them (slots, every
+        // other layer). All that is printed then is at most the clearance over them, whatever stands beside them, and the
+        // next planar layer passes over them. The lines are those of the whole layer, cut where the time changes.
+        // NPTOP_NO_FULL_DEPTH=1: off.
+        const bool full_depth = std::getenv("NPTOP_NO_FULL_DEPTH") == nullptr;
+        if (full_depth) {
+            for (size_t l = 0; l < layers.size(); ++ l)
+                if (slots.empty() || l + 1 >= layers.size() || layers[l + 1]->print_z - layers[size_t(slots.back())]->print_z > 2. * P.h + 1e-4)
+                    slots.push_back(int(l));
+            for (Cell &c : G.cells)
+                if (c.ok && c.patch >= 0 && c.kmin < P.n) c.kmin = 0;
+            // Pieces of a top's surface that were split off because something beside them stands too high by the time the top
+            // prints, and then dropped as too small or too flat for a top of their own (the rim beside Benchy's flag holder, the
+            // deck's corners), come back to it: their top curved layer prints by its height as well, before that rises.
+            std::vector<char> adopted(NN, 0);
+            size_t n_adopted = 0;
+            if (std::getenv("NPTOP_NO_ADOPT") == nullptr) {
+                const bool adopt7 = std::getenv("NPTOP_NO_ADOPT7") == nullptr; // (what the head would hit later prints before that rises)
+                std::vector<int> queue;
+                for (size_t u = 0; u < NN; ++ u)
+                    if (G.cells[u].ok && G.cells[u].patch >= 0 && G.cells[u].kmin < P.n) queue.push_back(int(u));
+                for (size_t at = 0; at < queue.size(); ++ at) {
+                    const Cell   c  = G.cells[size_t(queue[at])];
+                    Patch       &pa = patches[size_t(c.patch)];
+                    const int nb[4][2] = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+                    for (const auto &d : nb) {
+                        const int a = G.ci(c) + d[0], b = G.cj(c) + d[1];
+                        if (! G.inside(a, b)) continue;
+                        for (int v = G.first(a, b); v < G.last(a, b); ++ v) {
+                            Cell &q = G.cells[size_t(v)];
+                            // (a column at the edge with less than the full depth under it, the side leaning out: one column's
+                            // width of it, or a narrow ring is left a single column wide and dropped, the flag holder's low side)
+                            const bool thin = q.why == 4 && q.s - q.bot >= P.h && ! adopted[size_t(queue[at])];
+                            if (! q.hit || q.ok || q.virt || (q.why != 5 && ! thin && ! (adopt7 && q.why == 7)) || double(q.slope) > P.max_angle || virt_of[size_t(q.col)] >= 0 ||
+                                std::abs(double(q.s) - double(c.s)) > 1.5 * G.g * std::tan(P.max_angle * M_PI / 180.) + 0.02 ||
+                                q.s > pa.smax + 1e-3 || q.s < pa.host_ref - P.max_height + P.T)
+                                continue;
+                            q.ok = true; q.why = 0; q.patch = c.patch; q.kmin = 0; q.kmax = P.n;
+                            pa.cells.push_back(v);
+                            pa.smin = std::min(pa.smin, double(q.s));
+                            adopted[size_t(v)] = 1;
+                            ++ n_adopted;
+                            queue.push_back(v);
+                        }
+                    }
+                }
+            }
+            // A top's part under three columns wide between its edge and another top (the corner a band cuts off along an edge) is
+            // narrower than a line and was dropped, a notch in the edge (Benchy's roof beside the chimney): it goes to the top
+            // beside it, whose lines print there by their height if they have to.
+            size_t n_sliver = 0;
+            if (std::getenv("NPTOP_NO_SLIVER") == nullptr) {
+                auto near_node = [&](const Cell &c, int di, int dj) -> int {
+                    const int a = G.ci(c) + di, b = G.cj(c) + dj;
+                    if (! G.inside(a, b)) return -1;
+                    for (int v = G.first(a, b); v < G.last(a, b); ++ v) {
+                        const Cell &q = G.cells[size_t(v)];
+                        if (q.ok && q.patch >= 0 && q.kmin < P.n && std::abs(double(q.s) - double(c.s)) <= G.g * std::hypot(double(di), double(dj)) * std::tan(P.max_angle * M_PI / 180.) * 1.5 + 0.02) return v;
+                    }
+                    return -1;
+                };
+                for (int round = 0; round < 4; ++ round) {
+                    std::vector<char> wide(NN, 0);
+                    for (size_t u = 0; u < NN; ++ u) {
+                        const Cell &c = G.cells[u];
+                        if (! c.ok || c.patch < 0 || c.kmin >= P.n) continue;
+                        int nb9[9], n9 = 0;
+                        for (int dj = -1; dj <= 1; ++ dj)
+                            for (int di = -1; di <= 1; ++ di) {
+                                const int v = di == 0 && dj == 0 ? int(u) : near_node(c, di, dj);
+                                if (v >= 0 && G.cells[size_t(v)].patch == c.patch) nb9[n9 ++] = v;
+                            }
+                        if (n9 == 9) for (int v : nb9) wide[size_t(v)] = 1;
+                    }
+                    std::vector<std::pair<int, int>> moves;
+                    std::set<int> tongues;
+                    for (size_t u = 0; u < NN; ++ u) {
+                        const Cell &c = G.cells[u];
+                        if (! c.ok || c.virt || c.patch < 0 || c.kmin >= P.n || wide[u]) continue;
+                        // (only along an edge of the surface: between two tops a thin piece is the seam's own business)
+                        bool edge = false;
+                        for (int d = 1; d <= 2 && ! edge; ++ d)
+                            edge = near_node(c, d, 0) < 0 || near_node(c, -d, 0) < 0 || near_node(c, 0, d) < 0 || near_node(c, 0, -d) < 0;
+                        // or a tongue of it between two parts of one other top
+                        auto other = [&](int di, int dj) {
+                            for (int d = 1; d <= 2; ++ d) {
+                                const int v = near_node(c, di * d, dj * d);
+                                if (v < 0) return -1;
+                                if (G.cells[size_t(v)].patch != c.patch) return G.cells[size_t(v)].patch;
+                            }
+                            return -1;
+                        };
+                        auto pinched = [&](int di, int dj) { const int o = other(di, dj); return o >= 0 && o == other(-di, -dj); };
+                        const bool tongue = ! edge && (pinched(1, 0) || pinched(0, 1));
+                        if (! edge && ! tongue) continue;
+                        std::map<int, int> votes;
+                        for (int dj = -1; dj <= 1; ++ dj)
+                            for (int di = -1; di <= 1; ++ di) {
+                                const int v = di == 0 && dj == 0 ? -1 : near_node(c, di, dj);
+                                if (v < 0 || ! wide[size_t(v)]) continue;
+                                const int q = G.cells[size_t(v)].patch;
+                                if (q == c.patch || double(c.s) > patches[size_t(q)].smax + 1e-3 || double(c.s) < patches[size_t(q)].host_ref - P.max_height + P.T) continue;
+                                ++ votes[q];
+                            }
+                        int best = -1, nbest = 1;
+                        for (const auto &[q, n] : votes) if (n > nbest) { best = q; nbest = n; }
+                        if (best >= 0) { moves.emplace_back(int(u), best); if (tongue) tongues.insert(int(u)); }
+                    }
+                    // (a tongue of three cells or more: one or two are the steps of a seam)
+                    std::set<int> stay, seen;
+                    for (int u0 : tongues) {
+                        if (seen.count(u0)) continue;
+                        std::vector<int> stack{ u0 }, piece;
+                        seen.insert(u0);
+                        while (! stack.empty()) {
+                            const int u = stack.back(); stack.pop_back();
+                            piece.push_back(u);
+                            static const int nb[4][2] = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+                            for (const auto &d : nb)
+                                if (const int v = near_node(G.cells[size_t(u)], d[0], d[1]); v >= 0 && tongues.count(v) && seen.insert(v).second) stack.push_back(v);
+                        }
+                        if (piece.size() < 3) stay.insert(piece.begin(), piece.end());
+                    }
+                    moves.erase(std::remove_if(moves.begin(), moves.end(), [&stay](const std::pair<int, int> &m) { return stay.count(m.first) > 0; }), moves.end());
+                    if (moves.empty()) break;
+                    for (const auto &[u, q] : moves) {
+                        Cell  &c  = G.cells[size_t(u)];
+                        Patch &from = patches[size_t(c.patch)], &to = patches[size_t(q)];
+                        from.cells.erase(std::remove(from.cells.begin(), from.cells.end(), u), from.cells.end());
+                        to.cells.push_back(u);
+                        to.smin = std::min(to.smin, double(c.s));
+                        c.patch = q; c.kmin = 0; c.kmax = P.n;
+                        cov_want[size_t(u)] = -1; cov_of[size_t(u)] = -1;
+                        adopted[size_t(u)] = 1;
+                        ++ n_sliver;
+                    }
+                }
+            }
+            if (std::getenv("NPTOP_DEBUG") != nullptr) std::fprintf(stderr, "np print times: %zu sliver cells to the top beside them\n", n_sliver);
+            // The seams between bands hand over all they were meant to: what went back because a lower layer did not clear clears by
+            // its time now. Only where the later top's top layer itself does not clear the node stays with its own top.
+            for (size_t u = 0; u < NN; ++ u) {
+                Cell &c = G.cells[u];
+                if (c.ok && c.patch >= 0 && c.kmin < P.n && cov_want[u] >= 0) { cov_of[u] = cov_want[u]; c.kmax = kmax_want[u]; }
+            }
+            clearance(nullptr, true);
+            bool back = false;
+            for (size_t u = 0; u < NN; ++ u)
+                if (cov_of[u] >= 0 && ! pass_cov[size_t(P.n) - 1][u]) { cov_of[u] = -1; G.cells[u].kmax = P.n; back = true; }
+            if (back) clearance(nullptr, true);
+            // and no cell of a top may lose the top layer it had
+            bool lost = false;
+            for (size_t u = 0; u < NN && ! lost; ++ u) {
+                const Cell &c = G.cells[u];
+                lost = c.ok && c.patch >= 0 && c.kmin < P.n && cov_of[u] < 0 && ! adopted[u] && ! pass[size_t(P.n) - 1][u];
+            }
+            if (lost) {
+                for (size_t u = 0; u < NN; ++ u) { cov_of[u] = cov0[u]; G.cells[u].kmax = kmax0[u]; }
+                clearance(nullptr, true);
+            }
+            n_shingled = size_t(std::count_if(cov_of.begin(), cov_of.end(), [](int v) { return v >= 0; }));
+            if (std::getenv("NPTOP_DEBUG") != nullptr)
+                std::fprintf(stderr, "np print times: %zu strip nodes%s%s\n", n_shingled, back ? ", some kept by their own top" : "", lost ? " (as before: a top layer would not clear)" : "");
+            by_height.assign(size_t(P.n), std::vector<char>(NN, 0));
+            // Grown over the cells of the surface within r of one set (up to 45 deg and a bit between the two).
+            auto grow = [&](const std::vector<char> &in, double r) {
+                std::vector<char> res = in;
+                const int R = int(std::floor(r / G.g + 1e-9));
+                for (size_t u = 0; u < NN; ++ u) {
+                    if (! in[u]) continue;
+                    const Cell &c = G.cells[u];
+                    for (int dj = -R; dj <= R; ++ dj)
+                        for (int di = -R; di <= R; ++ di) {
+                            const int a = G.ci(c) + di, b = G.cj(c) + dj;
+                            if (di * di + dj * dj > R * R || ! G.inside(a, b)) continue;
+                            for (int v = G.first(a, b); v < G.last(a, b); ++ v) {
+                                const Cell &q = G.cells[v];
+                                if (q.ok && q.patch >= 0 && q.kmin < P.n && std::abs(double(q.s) - double(c.s)) <= G.g * std::hypot(double(di), double(dj)) + 0.1)
+                                    res[size_t(v)] = 1;
+                            }
+                        }
+                }
+                return res;
+            };
+            for (size_t u = 0; u < NN; ++ u)
+                by_height[size_t(P.n) - 1][u] = adopted[u] && ! pass[size_t(P.n) - 1][u];
+            by_height[size_t(P.n) - 1] = grow(by_height[size_t(P.n) - 1], G.g);
+            if (std::getenv("NPTOP_DEBUG") != nullptr)
+                std::fprintf(stderr, "np print times: %zu cells back to their tops, the top layer by height at %zu\n", n_adopted,
+                             size_t(std::count(by_height[size_t(P.n) - 1].begin(), by_height[size_t(P.n) - 1].end(), char(1))));
+            for (int k = P.n - 2; k >= 0; -- k) {
+                std::vector<char> &e = by_height[size_t(k)];
+                for (size_t u = 0; u < NN; ++ u) {
+                    const Cell &c = G.cells[u];
+                    if (! c.ok || c.patch < 0 || c.kmin >= P.n) continue;
+                    e[u] = cov_of[u] >= 0 && k >= c.kmax ? ! pass_cov[size_t(k)][u] : ! pass[size_t(k)][u];
+                }
+                // a cell more all around (the line's own width), and the layer under a piece of layer k + 1 that prints early
+                // goes early a tip's reach past it: printed later, it would run into that piece
+                e = grow(e, G.g);
+                const std::vector<char> over = grow(by_height[size_t(k) + 1], P.tip_r + G.g + kPieceLen);
+                for (size_t u = 0; u < NN; ++ u) e[u] |= over[u];
+            }
+            may_early.assign(size_t(P.n), std::vector<char>(NN, 1));
+            for (int k = 1; k < P.n; ++ k) {
+                std::vector<char> late(NN, 0);
+                for (size_t u = 0; u < NN; ++ u) late[u] = G.cells[u].ok && G.cells[u].patch >= 0 && ! by_height[size_t(k) - 1][u];
+                late = grow(late, P.tip_r + G.g);
+                for (size_t u = 0; u < NN; ++ u) may_early[size_t(k)][u] = ! late[u];
+            }
+            if (std::getenv("NPTOP_DEBUG") != nullptr)
+                for (int k = 0; k + 1 < P.n; ++ k)
+                    std::fprintf(stderr, "np print times: curved layer %d by height at %zu cells\n", k, size_t(std::count(by_height[size_t(k)].begin(), by_height[size_t(k)].end(), char(1))));
+        }
         size_t deeper = 0;
         bool   worse  = false;
-        if (! redo.empty()) {
-            clearance(&redo);
+        if (! redo.empty() && ! full_depth) {
+            if (stagger.empty()) clearance(&redo); else clearance(nullptr);
             for (size_t u = 0; u < NN && ! worse; ++ u) {
                 const Cell &c = G.cells[u];
                 worse = c.ok && c.patch >= 0 && (c.kmin > kmin0[u] || c.kmax > kmax0[u]);
                 deeper += c.ok && c.patch >= 0 && c.kmin < kmin0[u];
+            }
+            if (worse && ! stagger.empty()) {
+                // once more with every layer at the host
+                stagger.clear();
+                for (size_t u = 0; u < NN; ++ u) { G.cells[u].kmin = kmin0[u]; G.cells[u].kmax = kmax0[u]; }
+                cov_of = cov0;
+                for (int u : redo) G.cells[size_t(u)].kmin = 0;
+                clearance(nullptr);
+                worse  = false;
+                deeper = 0;
+                for (size_t u = 0; u < NN && ! worse; ++ u) {
+                    const Cell &c = G.cells[u];
+                    worse = c.ok && c.patch >= 0 && (c.kmin > kmin0[u] || c.kmax > kmax0[u]);
+                    deeper += c.ok && c.patch >= 0 && c.kmin < kmin0[u];
+                }
+                if (std::getenv("NPTOP_DEBUG") != nullptr) std::fprintf(stderr, "np stagger: off (a cell took fewer)\n");
             }
             if (worse) {
                 own_shoulder = false;
@@ -2447,6 +2792,13 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 clearance(nullptr);
             }
         }
+        if (std::getenv("NPTOP_DEBUG") != nullptr)
+            for (size_t pid = 0; pid < stagger.size(); ++ pid)
+                if (! stagger[pid].empty()) {
+                    std::fprintf(stderr, "np stagger top %zu (host %d): layers", pid, patches[pid].host);
+                    for (int l : stagger[pid]) std::fprintf(stderr, " %d", l);
+                    std::fprintf(stderr, "\n");
+                }
         if (std::getenv("NPTOP_DEBUG") != nullptr)
             std::fprintf(stderr, "np edge depth: %zu cells take more curved layers%s\n", deeper, worse ? " (reverted: a cell took fewer)" : "");
     }
@@ -2457,7 +2809,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // loop with room inside, goes; outside the top counts as outside); the strip's cells take one layer fewer and the
     // planar part rises there instead (handed-over seam nodes too, at most up to their kmax). kmin only grows, the
     // clearance is redone for what changed, and if any cell then fails even the top layer, all of it is undone.
-    if (P.n > 1 && std::getenv("NPTOP_NO_THIN") == nullptr) {
+    if (P.n > 1 && by_height.empty() && std::getenv("NPTOP_NO_THIN") == nullptr) {
         // Opening radius 0.75 mm (width under ~1.5 mm goes: at 0.5 mm, 1-1.5 mm strips still printed as one loop and
         // gap fill) and minimum island 20 mm2 (UNLAYERED_MOD: was 6: a 1.5 mm x 6 mm piece of a deeper layer where a narrow
         // side deck widens printed as a lone sub-layer, walls and one fill line, under the top layer there and nowhere
@@ -2775,6 +3127,28 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 append(clip_ol, layers[L]->lslices);
                 if (L + 1 < int(layers.size())) append(clip_ol, layers[L + 1]->lslices);
             }
+            // UNLAYERED_MOD: next to a lower top of the same surface, that one's lowest layer as well: the edge they share runs on
+            // (cut at its own layers only, a band higher up stopped 0.2 mm short of the rounded edge its neighbours reached:
+            // a step in the edge of Benchy's roof at either end of it)
+            if (! by_height.empty() && ! used.empty()) {
+                int Lmin = int(layers.size());
+                for (int L : used) Lmin = std::min(Lmin, int(L));
+                bool lower = false;
+                for (int u : p.cells) {
+                    const Cell &c = G.cells[size_t(u)];
+                    const int a = G.ci(c), b = G.cj(c);
+                    static const int nb[4][2] = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+                    for (const auto &d : nb) {
+                        if (lower || ! G.inside(a + d[0], b + d[1])) continue;
+                        for (int v = G.first(a + d[0], b + d[1]); v < G.last(a + d[0], b + d[1]); ++ v) {
+                            const Cell &q = G.cells[size_t(v)];
+                            lower |= q.ok && q.patch >= 0 && q.patch != pid && std::abs(q.s - c.s) < 0.2f && patches[size_t(q.patch)].smin < p.smin - 0.02;
+                        }
+                    }
+                    if (lower) break;
+                }
+                if (lower && Lmin > 0) append(clip_ol, layers[size_t(Lmin - 1)]->lslices);
+            }
             clip_ol = union_ex(clip_ol);
             outline = clip_ol;
             // UNLAYERED_MOD: the real outline is the top surface itself: the mesh's facets that are gentle enough for a
@@ -2915,6 +3289,22 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             ExPolygons sh = sharpen_corners(p.footprint, keep);
             if (! sh.empty()) p.footprint = std::move(sh);
         }
+        // UNLAYERED_MOD: full depth: where the top ends at cells the head cannot reach (beside something taller), its edge followed
+        // their 0.25 mm squares; smoothed there, the outline along the model's side stays.
+        if (! by_height.empty() && std::getenv("NPTOP_NO_BLOCK_SMOOTH") == nullptr && ! p.footprint.empty()) {
+            const ExPolygons out_of_reach = cells_to_expolygons_smooth(G, [&p](const Cell &c) { return ! c.ok && c.why == 7 && c.s > p.smin - 1. && c.s < p.smax + 1.; });
+            if (! out_of_reach.empty()) {
+                const ExPolygons near = offset_ex(out_of_reach, float(scale_(0.6)));
+                if (! intersection_ex(near, p.footprint).empty()) {
+                    const AABBTreeLines::LinesDistancer<Line> fd(to_lines(outline));
+                    const ExPolygons sm = intersection_ex(smooth_free_edges(p.footprint, fd, 0.5), union_ex(outline, p.footprint));
+                    ExPolygons mix = diff_ex(p.footprint, near);
+                    append(mix, intersection_ex(sm, near));
+                    mix = smooth(opening_ex(closing_ex(mix, float(scale_(0.02))), float(scale_(0.2))));
+                    if (! mix.empty()) p.footprint = std::move(mix);
+                }
+            }
+        }
         p.layer_footprint.assign(P.n, ExPolygons());
         for (int k = 0; k < P.n; ++ k) {
             // The ramp's steps outlined along the kmin field's own contour (k + 0.5), not the zigzag edge of the cell mask.
@@ -2929,7 +3319,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             const ExPolygons tk = smooth(intersection_ex(
                 cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }, 0, 0, -1, -1, &kval, float(k) + 0.5f),
                 offset_ex(tiles, float(scale_(0.5 * G.g)))));
-            p.layer_footprint[k] = k == P.n - 1 ? p.footprint :
+            // (full depth: every curved layer covers what the top one covers, also where that one grew past its cells; the layers
+            // under it stopped at the cells there and the top one bridged an empty pocket, beside Benchy's flag holder)
+            p.layer_footprint[k] = k == P.n - 1 || ! by_height.empty() ? p.footprint :
                 smooth(opening_ex(intersection_ex(reach_outline(tk, outline, 1.5 * G.g), p.footprint), float(scale_(0.5 * G.g))));
         }
         if (const char *probe = std::getenv("NPTOP_PROBE")) {
@@ -2963,7 +3355,217 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
         }
         p.fp0       = p.footprint;
-        p.outer     = p.footprint;
+        // UNLAYERED_MOD: run-out. Where the surface turns down too steeply for a curved layer, the top ended at once, a full T
+        // high, and what the planar layers had left outside it up to the model's side was a strip narrower than a wall: dropped
+        // (a groove across Benchy's cabin arms where they level off) or walled on both sides of nothing. Now every curved
+        // layer carries on past the edge, at the top's own slope, until it meets the model's side (within half a layer, like
+        // any step): the lower the layer the farther. The planar layers there are cut to the same depth as under the top.
+        // NPTOP_NO_RUNOUT=1: off.
+        if (P.n > 1 && std::getenv("NPTOP_NO_RUNOUT") == nullptr) {
+            const double tmax = std::tan(P.max_angle * M_PI / 180.), dmax = 1.25;
+            const int    R    = int(std::ceil(dmax / G.g));
+            static const double run_cos = std::getenv("NPTOP_RUNOUT_COS") ? std::atof(std::getenv("NPTOP_RUNOUT_COS")) : 0.9; // (about 25 deg to either side of straight down)
+            std::vector<float> plane(NN, 1e30f); // the top carried on over the columns beside it
+            std::vector<Vec2f> down; // and which way is down there
+            for (int u : p.cells) {
+                const Cell &c = G.cells[size_t(u)];
+                if (! c.ok || c.patch != pid) continue;
+                plane[size_t(u)] = c.s;
+            }
+            {
+                std::vector<float> dist(NN, 1e30f);
+                down.assign(NN, Vec2f::Zero());
+                for (int u : p.cells) {
+                    const Cell &c = G.cells[size_t(u)];
+                    if (! c.ok || c.patch != pid) continue;
+                    const int a = G.ci(c), b = G.cj(c);
+                    // Which way the top falls here. Along a side that climbs with the top, the top's own outline is the edge: it
+                    // runs out downhill only (a corner of Benchy's deck took its climbing side along and was dropped for it).
+                    // (a plane through the gentle cells around it: at a corner they lie to one side, and a cell on the rounded edge
+                    // itself says which way the side falls, not the top)
+                    double gx = 0., gy = 0.;
+                    {
+                        double n = 0., mx = 0., my = 0., ms = 0., xx = 0., yy = 0., xy = 0., xs = 0., ys = 0.;
+                        for (int dj = -3; dj <= 3; ++ dj)
+                            for (int di = -3; di <= 3; ++ di) {
+                                if (! G.inside(a + di, b + dj)) continue;
+                                for (int v = G.first(a + di, b + dj); v < G.last(a + di, b + dj); ++ v) {
+                                    const Cell &q = G.cells[size_t(v)];
+                                    if (! q.ok || q.patch < 0 || double(q.slope) > P.max_angle + 1. || std::abs(q.s - c.s) > 1.) continue;
+                                    const double h = double(q.s - c.s) / G.g;
+                                    n += 1.; mx += di; my += dj; ms += h; xx += di * di; yy += dj * dj; xy += di * dj; xs += di * h; ys += dj * h;
+                                }
+                            }
+                        if (n >= 3.) {
+                            xx -= mx * mx / n; yy -= my * my / n; xy -= mx * my / n; xs -= mx * ms / n; ys -= my * ms / n;
+                            if (const double det = xx * yy - xy * xy; det > 1e-3) {
+                                gx = (xs * yy - ys * xy) / det; gy = (ys * xx - xs * xy) / det;
+                            }
+                        }
+                    }
+                    const double gl = std::hypot(gx, gy);
+                    for (int dj = -R; dj <= R; ++ dj)
+                        for (int di = -R; di <= R; ++ di) {
+                            const double d = G.g * std::hypot(double(di), double(dj));
+                            const bool up = gl > 0.03 && ((gx * di + gy * dj) * G.g > -run_cos * gl * d || // (or more than a column to the side)
+                                                          std::abs(gx * dj - gy * di) * G.g > 0.2 * gl);
+                            if (d > dmax || ! G.inside(a + di, b + dj)) continue;
+                            for (int v = G.first(a + di, b + dj); v < G.last(a + di, b + dj); ++ v) {
+                                const Cell &q = G.cells[size_t(v)];
+                                if (! q.hit || q.ok || q.why != 3 || q.s > c.s || c.s - q.s > 2. || d >= dist[size_t(v)]) continue;
+                                dist[size_t(v)] = float(d);
+                                plane[size_t(v)] = up ? 1e30f : float(c.s - tmax * d);
+                                down[size_t(v)]  = gl > 0.03 ? Vec2f(float(-gx / gl), float(-gy / gl)) : Vec2f(float(G.g * di / d), float(G.g * dj / d));
+                            }
+                        }
+                }
+            }
+            // what is nearer to another top is that one's to run out over
+            std::vector<char> shared(NN, 0);
+            for (size_t v = 0; v < NN; ++ v) {
+                if (plane[v] > 1e29f || G.cells[v].ok) continue;
+                const int a = G.ci(G.cells[v]), b = G.cj(G.cells[v]);
+                double mine = 1e30, other = 1e30;
+                for (int dj = -R; dj <= R; ++ dj)
+                    for (int di = -R; di <= R; ++ di) {
+                        if (! G.inside(a + di, b + dj)) continue;
+                        for (int w = G.first(a + di, b + dj); w < G.last(a + di, b + dj); ++ w) {
+                            const Cell &q = G.cells[size_t(w)];
+                            if (! q.ok || q.patch < 0 || std::abs(q.s - G.cells[v].s) > 2.) continue;
+                            double &m = q.patch == pid ? mine : other;
+                            m = std::min(m, std::hypot(double(di), double(dj)) + (q.patch < pid ? -1e-3 : 0.));
+                        }
+                    }
+                if (other < mine) { plane[v] = 1e30f; shared[v] = 1; }
+            }
+            auto idx = [&G](const Cell &c) { return size_t(&c - G.cells.data()); };
+            const auto dom = [&](const Cell &c) { return plane[idx(c)] < 1e29f; };
+            const std::function<float(const Cell &)> over = [&](const Cell &c) { return plane[idx(c)] - c.s; };
+            const ExPolygons dom_area = cells_to_expolygons_smooth(G, dom);
+            const ExPolygons not_mine = cells_to_expolygons_smooth(G, [pid, &p](const Cell &c) { return c.ok && c.patch >= 0 && c.patch != pid && c.s > p.smin - 2. && c.s < p.smax + 2.; }); // (not a roof far over it)
+            auto reach_k = [&](int k) {
+                return diff_ex(diff_ex(intersection_ex(cells_to_expolygons_smooth(G, dom, 0, 0, -1, -1, &over, float((P.n - 1 - k) * P.h + 0.5 * P.h)), dom_area), p.fp0), not_mine);
+            };
+            // It grows on to the model's side, and the cut under it past that, downhill only: to the sides it ate 0.6 mm into the
+            // walls beside it (the hull beside the corners of Benchy's deck).
+            ExPolygons lane;
+            {
+                Polygons sq;
+                const double hg = 0.5 * G.g + 0.02;
+                for (size_t v = 0; v < NN; ++ v)
+                    if (plane[v] < 1e29f && ! G.cells[v].ok)
+                        for (int t = -2; t <= 3; ++ t) {
+                            const double x = G.cx(G.ci(G.cells[v])) + 0.5 * t * G.g * down[v].x(), y = G.cy(G.cj(G.cells[v])) + 0.5 * t * G.g * down[v].y();
+                            sq.emplace_back(Points{ Point::new_scale(x - hg, y - hg), Point::new_scale(x + hg, y - hg), Point::new_scale(x + hg, y + hg), Point::new_scale(x - hg, y + hg) });
+                        }
+                lane = opening_ex(closing_ex(union_ex(sq), float(scale_(0.15))), float(scale_(0.05)));
+                // (to the sides as well where nothing stands: out to the model's side past the last column)
+                if (! lane.empty()) {
+                    Polygons beside;
+                    for (size_t v = 0; v < NN; ++ v) {
+                        const Cell &q = G.cells[v];
+                        if (! q.hit || q.ok || plane[v] < 1e29f || q.s < p.smin - 2. || q.bot > p.smax) continue;
+                        // (a side that falls away from the run-out is the model's side itself)
+                        double near_d = 1e30, near_s = -1e30;
+                        for (int dj = -2; dj <= 2; ++ dj)
+                            for (int di = -2; di <= 2; ++ di) {
+                                const int a = G.ci(q) + di, b = G.cj(q) + dj;
+                                if (! G.inside(a, b)) continue;
+                                for (int w = G.first(a, b); w < G.last(a, b); ++ w)
+                                    if (plane[size_t(w)] < 1e29f && ! G.cells[size_t(w)].ok && std::hypot(double(di), double(dj)) < near_d) {
+                                        near_d = std::hypot(double(di), double(dj)); near_s = G.cells[size_t(w)].s;
+                                    }
+                            }
+                        if (near_d > 1e29 || q.s < near_s - 0.15) continue;
+                        const double x = G.cx(G.ci(q)), y = G.cy(G.cj(q)), h2 = 0.5 * G.g + 0.01;
+                        beside.emplace_back(Points{ Point::new_scale(x - h2, y - h2), Point::new_scale(x + h2, y - h2), Point::new_scale(x + h2, y + h2), Point::new_scale(x - h2, y + h2) });
+                    }
+                    append(lane, diff_ex(offset_ex(lane, float(scale_(1.5 * G.g))), union_ex(beside)));
+                    lane = union_ex(lane);
+                }
+            }
+            std::vector<ExPolygons> raw(static_cast<size_t>(P.n));
+            for (int k = 0; k < P.n; ++ k) raw[size_t(k)] = reach_k(k);
+            p.runout.assign(size_t(P.n), ExPolygons());
+            size_t n_run = 0;
+            if (std::getenv("NPTOP_DEBUG") != nullptr) {
+                size_t nd = 0, ns = 0;
+                for (size_t v = 0; v < NN; ++ v) { nd += plane[v] < 1e29f && ! G.cells[v].ok; ns += shared[v]; }
+                auto ar = [](const ExPolygons &e) { double t = 0.; for (const ExPolygon &x : e) t += std::abs(x.area()); return t * SCALING_FACTOR * SCALING_FACTOR; };
+                if (const char *rp = std::getenv("NPTOP_DEBUG_RUNOUT"); rp != nullptr && std::atoi(rp) == pid)
+                    for (size_t v = 0; v < NN; ++ v)
+                        if (plane[v] < 1e29f && ! G.cells[v].ok)
+                            std::fprintf(stderr, "np ro %.2f %.2f s %.2f plane %.2f lvl %d\n", G.cx(G.ci(G.cells[v])), G.cy(G.cj(G.cells[v])), G.cells[v].s, plane[v], int(G.cells[v].level));
+                std::fprintf(stderr, "np run-out? top %d: %zu columns beside it, %zu another's, areas %.2f %.2f %.2f dom %.2f\n", pid, nd, ns, ar(raw.front()), ar(raw[raw.size() / 2]), ar(raw.back()), ar(dom_area));
+            }
+            for (const ExPolygon &e : opening_ex(raw.front(), float(scale_(0.15)))) {
+                // (under 1 mm2 it is a corner of an edge, no edge; unless another top takes the rest of it)
+                double least = 1.;
+                {
+                    const ExPolygons beside = offset_ex(e, float(scale_(1.5 * G.g)));
+                    for (size_t v = 0; v < NN && least == 1.; ++ v)
+                        if (shared[v] && G.cells[v].s > p.smin - 2. && G.cells[v].s < p.smax) {
+                            const Point q = Point::new_scale(G.cx(G.ci(G.cells[v])), G.cy(G.cj(G.cells[v])));
+                            for (const ExPolygon &x : beside) if (x.contains(q)) { least = 0.4; break; }
+                        }
+                }
+                if (std::getenv("NPTOP_DEBUG") != nullptr && std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR > 0.2)
+                    std::fprintf(stderr, "np run-out? top %d: %.2f mm2 (least %.1f) at %.1f,%.1f\n", pid, std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR, least,
+                                 unscale<double>(get_extents(e).center().x()), unscale<double>(get_extents(e).center().y()));
+                if (std::abs(e.area()) * SCALING_FACTOR * SCALING_FACTOR < least) continue;
+                // level edges only: along a side that climbs with the top, the top's own outline is the edge
+                double lo = 1e30, hi = -1e30, sum = 0.; int n = 0;
+                const BoundingBox eb = get_extents(e);
+                const int a0 = std::max(0, int((unscale<double>(eb.min.x()) - G.x0) / G.g)), a1 = std::min(G.nx - 1, int((unscale<double>(eb.max.x()) - G.x0) / G.g) + 1);
+                const int b0 = std::max(0, int((unscale<double>(eb.min.y()) - G.y0) / G.g)), b1 = std::min(G.ny - 1, int((unscale<double>(eb.max.y()) - G.y0) / G.g) + 1);
+                for (int b = b0; b <= b1; ++ b)
+                    for (int a = a0; a <= a1; ++ a) {
+                        if (! e.contains(Point::new_scale(G.cx(a), G.cy(b)))) continue;
+                        for (int v = G.first(a, b); v < G.last(a, b); ++ v)
+                            if (plane[size_t(v)] < 1e29f && ! G.cells[size_t(v)].ok) {
+                                const double q = plane[size_t(v)];
+                                lo = std::min(lo, q); hi = std::max(hi, q); sum += q; ++ n;
+                            }
+                    }
+                if (std::getenv("NPTOP_DEBUG") != nullptr) std::fprintf(stderr, "np run-out?   %d columns, plane %.2f..%.2f\n", n, lo, hi);
+                if (n < 4 || hi - lo > std::max(2. * P.h, 0.5)) continue;
+                const double m = sum / n;
+                ExPolygons whole;
+                for (int k = 0; k < P.n; ++ k) {
+                    ExPolygons a = intersection_ex(raw[size_t(k)], offset_ex(e, float(scale_(0.05))));
+                    if (a.empty()) continue;
+                    // its edge is the model's section at the height where the step ends
+                    const double zs = m - (P.n - 1 - k) * P.h - 0.5 * P.h;
+                    size_t L = 0;
+                    for (size_t l = 1; l < layers.size(); ++ l)
+                        if (std::abs(layers[l]->slice_z - zs) < std::abs(layers[L]->slice_z - zs)) L = l;
+                    a = diff_ex(diff_ex(intersection_ex(reach_outline(a, layers[L]->lslices, 1.5 * G.g), lane), p.fp0), not_mine);
+                    // only what hangs together with the layer
+                    a = opening_ex(a, float(scale_(0.04)));
+                    const ExPolygons at = offset_ex(p.layer_footprint[size_t(k)], float(scale_(0.06)));
+                    a.erase(std::remove_if(a.begin(), a.end(), [&](const ExPolygon &x) { return intersection_ex(ExPolygons{ x }, at).empty(); }), a.end());
+                    if (a.empty()) continue;
+                    append(p.runout[size_t(k)], a);
+                    append(whole, a);
+                }
+                if (whole.empty()) continue;
+                whole = union_ex(whole);
+                p.runout_cut.emplace_back(m, diff_ex(union_ex(whole, intersection_ex(offset_ex(whole, float(scale_(0.25))), lane)), p.fp0));
+                ++ n_run;
+                if (std::getenv("NPTOP_DEBUG") != nullptr)
+                    std::fprintf(stderr, "np run-out top %d: %.1f mm2 at %.1f,%.1f, height %.2f\n", pid, std::accumulate(p.runout_cut.back().second.begin(), p.runout_cut.back().second.end(), 0., [](double t, const ExPolygon &x) { return t + std::abs(x.area()); }) * SCALING_FACTOR * SCALING_FACTOR,
+                                 unscale<double>(eb.center().x()), unscale<double>(eb.center().y()), m);
+            }
+            if (n_run == 0) p.runout.clear();
+            else
+                for (int k = 0; k < P.n; ++ k)
+                    if (! p.runout[size_t(k)].empty()) {
+                        append(p.layer_footprint[size_t(k)], p.runout[size_t(k)]);
+                        p.layer_footprint[size_t(k)] = smooth(closing_ex(p.layer_footprint[size_t(k)], float(scale_(0.07))));
+                    }
+            p.footprint = p.layer_footprint[size_t(P.n) - 1];
+        }
+        p.outer     = p.fp0;
         p.smin_lift = p.smin;
         p.handoff.assign(P.n, ExPolygons());
     }
@@ -3123,6 +3725,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     struct Job { Points pts; int k; ExtrusionRole role; const Flow *flow; double flow_scale; bool closed; double mm3 = 0.; float width = 0.f; float height = 0.f; bool gap = false; };
     std::vector<std::pair<LayerRegion *, std::unique_ptr<ExtrusionEntityCollection>>> shells;
     std::vector<int> shell_pid; // the top of each entry in shells
+    struct Piece { int l; size_t region; int k; double host_z; std::unique_ptr<ExtrusionPath> path; };
+    std::vector<std::pair<LayerRegion *, std::unique_ptr<ExtrusionEntityCollection>>> with_top; // pieces that print with another top
+    std::vector<Piece> pieces; // lines of curved layers that print by their height (see "print times")
+    std::vector<std::pair<LayerRegion *, std::unique_ptr<ExtrusionEntityCollection>>> early; // curved layers printed before their top's host (staggered)
     std::vector<ExPolygons> patch_cover(patches.size()); // per top: what its top curved layer covers
 
     for (const Patch &p : patches) {
@@ -3160,7 +3766,14 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
         const Flow &last_loop_flow = n_loops == 1 ? ext_flow : perim_flow;
         // Fill bead edge overlaps the last loop's bead edge by 15 % of a solid line.
+        // UNLAYERED_MOD: the fill keeps its lines' turns half a spacing inside the area it is given, as it does for a planar
+        // layer, so the area ends at the last loop's bead edge (less a 10 % overlap). Half a line had been taken off here as
+        // well: a 0.17 mm gap between walls and fill all around every curved layer, a groove where two tops meet.
+        // NPTOP_FILL_GAP=1: as before.
+        static const bool fill_gap = std::getenv("NPTOP_FILL_GAP") != nullptr;
         auto fill_inset_for = [&](const Flow &fill) {
+            if (! fill_gap)
+                return float(loop_offset.back() + 0.5 * last_loop_flow.scaled_width() - 0.1 * fill.scaled_width());
             return float(loop_offset.back() + 0.5 * last_loop_flow.scaled_width() + 0.5 * fill.scaled_width() - 0.15 * fill.scaled_width());
         };
 
@@ -3184,8 +3797,15 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // Walls only along the patch's outer edge (the object's side or the seam against the planar stairs).
         // A deeper curved layer ends early where the kmin ramp starts; that edge runs across the inside of the
         // surface, and loops along it showed through the top layer as a diagonal band of inner wall.
-        const ExPolygons wall_band = diff_ex(offset_ex(p.outer, float(scale_(0.05))),
-                                             offset_ex(p.outer, -float(loop_offset.back() + 0.75 * perim_flow.scaled_spacing())));
+        std::vector<ExPolygons> outers(size_t(P.n), p.outer), wall_bands;
+        for (int k = 0; k < P.n; ++ k) {
+            if (! p.runout.empty() && ! p.runout[size_t(k)].empty()) {
+                append(outers[size_t(k)], p.runout[size_t(k)]);
+                outers[size_t(k)] = closing_ex(outers[size_t(k)], float(scale_(0.07)));
+            }
+            wall_bands.push_back(diff_ex(offset_ex(outers[size_t(k)], float(scale_(0.05))),
+                                         offset_ex(outers[size_t(k)], -float(loop_offset.back() + 0.75 * perim_flow.scaled_spacing()))));
+        }
         // The fills of a band can throw instead of coming back empty: a sliver of a curved layer's footprint reaches
         // the Voronoi code's resolution limit and the gap fill's medial axis gives up (Slic3r::OutOfRange out of
         // VoronoiUtils). That must cost this top its curved band, never the slice: the band is dropped here and the
@@ -3209,7 +3829,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         if (top) { jobs.push_back({ poly.points, k, role, lf, 1., true }); return; }
                         Polyline closed(poly.points);
                         closed.points.push_back(poly.points.front());
-                        Polylines kept = intersection_pl(Polylines{ closed }, wall_band);
+                        Polylines kept = intersection_pl(Polylines{ closed }, wall_bands[size_t(k)]);
                         if (kept.size() == 1 && std::abs(kept.front().length() - closed.length()) < scale_(0.01)) {
                             jobs.push_back({ poly.points, k, role, lf, 1., true });
                             return;
@@ -3231,7 +3851,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 const Flow      &flow      = top ? top_flow : solid_flow;
                 // Inside the wall band the fill stops at the last loop; at an inner (kmin ramp) edge it runs to the edge.
                 const ExPolygons fill_area = top ? offset_ex(p.layer_footprint[k], -fill_inset_for(flow)) :
-                    intersection_ex(offset_ex(p.layer_footprint[k], -float(0.5 * flow.scaled_spacing())), offset_ex(p.outer, -fill_inset_for(flow)));
+                    intersection_ex(offset_ex(p.layer_footprint[k], -float(0.5 * flow.scaled_spacing())), offset_ex(outers[size_t(k)], -fill_inset_for(flow)));
                 const double     angle     = top_angle + (((P.n - 1 - k) % 2) ? 90. : 0.);
                 for (const ExPolygon &ex : fill_area) {
                     Polylines lines;
@@ -3285,7 +3905,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // A deeper layer ends early on the clearance ramp, where the planar part stands higher: its gap fill keeps a
                 // bead away from that edge (it ran 0.12 mm under Benchy's planar wall there).
                 if (! top)
-                    gap_area = diff_ex(gap_area, offset_ex(diff_ex(p.outer, p.handoff[k].empty() ? p.layer_footprint[k] :
+                    gap_area = diff_ex(gap_area, offset_ex(diff_ex(outers[size_t(k)], p.handoff[k].empty() ? p.layer_footprint[k] :
                                                                    union_ex(p.layer_footprint[k], p.handoff[k])), float(gflow.scaled_width())));
                 const ExPolygons gaps = opening_ex(gap_area, float(scale_(0.05)));
                 for (const ExPolygon &gap : gaps) {
@@ -3386,6 +4006,187 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
 
         // Lift every toolpath (in parallel): samples and heights first, then one path per toolpath, metered per segment.
         std::vector<std::vector<std::unique_ptr<ExtrusionPath>>> lifted(jobs.size());
+        std::vector<std::vector<int>> lifted_slot(jobs.size()); // per path: the layer it prints after by height, -1: with its curved layer
+        // The slot of each sample of a line of curved layer k of this top.
+        std::atomic<int> n_top_early(0), n_top_late(0);
+        bool top_by_height = false;
+        if (! by_height.empty())
+            for (int u : p.cells) top_by_height |= by_height[size_t(P.n) - 1][size_t(u)] != 0;
+        auto sample_slots = [&](int k, bool wall, const std::vector<Vec2d> &xy, const std::vector<double> &z, size_t ra, size_t rb) {
+            std::vector<int> t(rb - ra + 1, -1);
+            if (by_height.empty()) return t;
+            std::vector<int> ends;
+            if (k + 1 >= P.n) {
+                // The top curved layer prints in one go, but for the ends of its walls that reach past its cells into a corner
+                // (its outline goes up to 0.5 mm farther): where they run into what stands beside them by then, they print by
+                // their height like the layers under them; where the layers still to come beside them (a top printed ahead of
+                // its height) would pass under them, they wait for those.
+                if (! wall && ! top_by_height) return t;
+                const double zh = host->print_z;
+                const double z1 = size_t(p.host) + 1 < layers.size() ? layers[size_t(p.host) + 1]->print_z : 1e30;
+                const int    R  = int(std::ceil(0.5 / G.g));
+                for (size_t i = ra; wall && i <= rb; ++ i) {
+                    const int a = int(std::lround((xy[i].x() - G.x0) / G.g)), b = int(std::lround((xy[i].y() - G.y0) / G.g));
+                    bool stands = false, comes = false;
+                    for (int dj = -R; dj <= R; ++ dj)
+                        for (int di = -R; di <= R; ++ di) {
+                            if (! G.inside(a + di, b + dj) || std::hypot(G.cx(a + di) - xy[i].x(), G.cy(b + dj) - xy[i].y()) > 0.5) continue;
+                            for (int v = G.first(a + di, b + dj); v < G.last(a + di, b + dj); ++ v) {
+                                const Cell &q = G.cells[size_t(v)];
+                                if (! q.hit || q.bot >= zh) continue;
+                                const bool on = q.ok && q.patch >= 0 && q.kmin < P.n;
+                                if (on && (q.patch == pid || cov_of[size_t(v)] == pid)) continue;
+                                const double up = on ? (patches[size_t(q.patch)].host < p.host ? double(q.s) : -1e30) : std::min(double(q.s), zh);
+                                stands |= up > z[i] + P.h + 0.1;
+                                comes  |= p.cut_host > p.host && ! on && z[i] > z1 + 0.5 * P.h + 0.05 && q.s > z1 - 0.5 * P.h;
+                            }
+                        }
+                    if (stands) {
+                        // only over layers that are early there themselves
+                        double best = 1e30; int bu = -1;
+                        for (int dj = -3; dj <= 3; ++ dj)
+                            for (int di = -3; di <= 3; ++ di) {
+                                if (! G.inside(a + di, b + dj)) continue;
+                                for (int v = G.first(a + di, b + dj); v < G.last(a + di, b + dj); ++ v) {
+                                    const Cell &q = G.cells[size_t(v)];
+                                    const double d = std::hypot(G.cx(a + di) - xy[i].x(), G.cy(b + dj) - xy[i].y());
+                                    if (q.ok && q.patch == pid && std::abs(q.s - z[i]) < 1. && d < best) { best = d; bu = v; }
+                                }
+                            }
+                        const int l = bu >= 0 && may_early[size_t(k)][size_t(bu)] && virt_of[G.cells[size_t(bu)].col] < 0 ? slot_at(z[i]) : -1;
+                        if (l >= 0 && l < p.host) t[i - ra] = l;
+                    } else if (comes) {
+                        int l = p.host;
+                        while (size_t(l) + 1 < layers.size() && layers[size_t(l) + 1]->print_z <= z[i] + 0.5 * P.h + 0.05 + 1e-6) ++ l;
+                        if (l > p.host) t[i - ra] = l;
+                    }
+                }
+                // one time per stretch (the lowest height's), and none for a speck
+                for (size_t i0 = 0; i0 < t.size();) {
+                    size_t i1 = i0;
+                    while (i1 + 1 < t.size() && (t[i1 + 1] < 0) == (t[i0] < 0) && (t[i0] < 0 || (t[i1 + 1] > p.host) == (t[i0] > p.host))) ++ i1;
+                    if (t[i0] >= 0) {
+                        double len = 0.;
+                        for (size_t i = i0; i < i1; ++ i) len += (xy[ra + i + 1] - xy[ra + i]).norm();
+                        const int l = len < 0.25 ? -1 : *std::min_element(t.begin() + i0, t.begin() + i1 + 1);
+                        for (size_t i = i0; i <= i1; ++ i) t[i] = l;
+                        if (l >= 0) ++ (l > p.host ? n_top_late : n_top_early);
+                    }
+                    i0 = i1 + 1;
+                }
+                if (! top_by_height) return t;
+                ends.swap(t);
+                t.assign(rb - ra + 1, -1);
+            }
+            std::vector<char> can(t.size(), 1); // may be lengthened here
+            const int due = k_layer(pid, k);
+            // (by height on the very layer the rest of its curved layer is due, too: those pieces come first there, under the
+            // pieces of the layers above; a top's own host is last, its shells print before any piece)
+            auto slot_for = [&](double zz) { const int l = slot_at(zz); return l >= 0 && l <= due && l < p.host ? l : -1; };
+            for (size_t i = ra; i <= rb; ++ i) {
+                const int a = int(std::lround((xy[i].x() - G.x0) / G.g)), b = int(std::lround((xy[i].y() - G.y0) / G.g));
+                double best = 1e30; int bu = -1;
+                const int Rq = 6; // (the outline reaches up to 1 mm past the cells, the run-out farther)
+                for (int dj = -Rq; dj <= Rq; ++ dj)
+                    for (int di = -Rq; di <= Rq; ++ di) {
+                        if (! G.inside(a + di, b + dj)) continue;
+                        for (int v = G.first(a + di, b + dj); v < G.last(a + di, b + dj); ++ v) {
+                            const Cell &q = G.cells[size_t(v)];
+                            if (! q.ok || (q.patch != pid && cov_of[size_t(v)] != pid) || std::abs(q.s - (P.n - 1 - k) * P.h - z[i]) > 1.) continue;
+                            const double d = std::hypot(G.cx(a + di) - xy[i].x(), G.cy(b + dj) - xy[i].y());
+                            if (d < best) { best = d; bu = v; }
+                        }
+                    }
+                can[i - ra] = bu >= 0 && may_early[size_t(k)][size_t(bu)];
+                if (bu < 0 || ! by_height[size_t(k)][size_t(bu)]) continue;
+                t[i - ra] = slot_for(z[i]);
+                if (t[i - ra] < 0) continue;
+                // Another top that is done by then and stands higher within the tip's reach (a band printed ahead of its height):
+                // the piece prints with that top instead, under its layers above k. The planar part under it must be there by then.
+                const int R = int(std::floor((P.tip_r + G.g + 0.5) / G.g + 1e-9)); // (a top's outline reaches up to 0.5 mm past its cells)
+                int with = -1;
+                for (int dj = -R; dj <= R; ++ dj)
+                    for (int di = -R; di <= R; ++ di) {
+                        if (di * di + dj * dj > R * R || ! G.inside(a + di, b + dj)) continue;
+                        for (int v = G.first(a + di, b + dj); v < G.last(a + di, b + dj); ++ v) {
+                            const Cell &q = G.cells[size_t(v)];
+                            if (! q.ok || q.patch < 0 || q.kmin >= P.n || q.patch == pid) continue;
+                            const bool   whole = cov_of[size_t(v)] < 0 || patches[size_t(cov_of[size_t(v)])].host <= t[i - ra];
+                            const double up    = q.s - (whole ? 0. : (P.n - q.kmax) * P.h);
+                            const int    hq    = patches[size_t(q.patch)].host;
+                            if (hq <= t[i - ra] && std::abs(up - z[i]) < 1.5 && up > z[i] + 0.5 * P.h + 0.05 && (with < 0 || hq < with)) with = hq;
+                        }
+                    }
+                if (with >= 0 && (size_t(with) + 1 >= layers.size() || layers[size_t(with) + 1]->print_z > z[i] - 0.5 * P.h - 1e-6))
+                    t[i - ra] = with + int(layers.size());
+            }
+            // Runs too short to print well join a neighbour: first a short wait between two early runs goes early as well
+            // (always clear), then a run under 0.6 mm takes the earlier of its neighbours' times.
+            auto each_run = [&](double min_len, bool waits) {
+                for (size_t i0 = 0; i0 < t.size();) {
+                    size_t i1 = i0;
+                    while (i1 + 1 < t.size() && t[i1 + 1] == t[i0]) ++ i1;
+                    double len = 0.;
+                    for (size_t i = i0; i <= i1 && i + 1 < t.size(); ++ i) len += (xy[ra + i + 1] - xy[ra + i]).norm();
+                    if (len < min_len && (i0 > 0 || i1 + 1 < t.size()) && (t[i0] < 0) == waits) {
+                        if (waits) {
+                            if (std::all_of(can.begin() + i0, can.begin() + i1 + 1, [](char c) { return c != 0; }))
+                                for (size_t i = i0; i <= i1; ++ i) t[i] = slot_for(z[ra + i]);
+                        } else {
+                            // the neighbour whose time suits its heights better; left alone if neither does
+                            double lo = 1e30, hi = -1e30;
+                            for (size_t i = i0; i <= std::min(i1 + 1, t.size() - 1); ++ i) { lo = std::min(lo, z[ra + i]); hi = std::max(hi, z[ra + i]); }
+                            int to = -1; double bc = len < 0.3 ? 1e30 : 0.08;
+                            for (int side = 0; side < 2; ++ side) {
+                                if (side == 0 ? i0 == 0 : i1 + 1 >= t.size()) continue;
+                                const int tl = side == 0 ? t[i0 - 1] : t[i1 + 1];
+                                if (tl < 0) continue;
+                                const int l = tl % int(layers.size());
+                                const double zl = layers[size_t(l)]->print_z, zn = size_t(l) + 1 < layers.size() ? layers[size_t(l) + 1]->print_z : zl + P.h;
+                                const double cost = std::max({ 0., zl - (0.5 * P.h + 0.05) - lo, hi - zn - (0.5 * P.h - 0.05) });
+                                if (cost < bc) { bc = cost; to = tl; }
+                            }
+                            if (to >= 0) for (size_t i = i0; i <= i1; ++ i) t[i] = to;
+                        }
+                    }
+                    i0 = i1 + 1;
+                }
+            };
+            each_run(2., true);
+            // A short piece beside the rest of its layer takes more of it, up to kPieceLen, as far as its time suits (a row of
+            // dots where the two met). By height always clears; the layer under it is early that much farther (see by_height).
+            for (size_t i0 = 0; i0 < t.size();) {
+                size_t i1 = i0;
+                while (i1 + 1 < t.size() && t[i1 + 1] == t[i0]) ++ i1;
+                const size_t next = i1 + 1;
+                if (t[i0] >= 0 && t[i0] < int(layers.size())) {
+                    double len = 0.;
+                    for (size_t i = i0; i < i1; ++ i) len += (xy[ra + i + 1] - xy[ra + i]).norm();
+                    for (size_t i = i1 + 1; i < t.size() && t[i] < 0 && can[i] && len < kPieceLen && slot_for(z[ra + i]) == t[i0]; ++ i) {
+                        len += (xy[ra + i] - xy[ra + i - 1]).norm(); t[i] = t[i0]; }
+                    for (size_t i = i0; i > 0 && t[i - 1] < 0 && can[i - 1] && len < kPieceLen && slot_for(z[ra + i - 1]) == t[i0]; -- i) {
+                        len += (xy[ra + i] - xy[ra + i - 1]).norm(); t[i - 1] = t[i0]; }
+                }
+                i0 = next;
+            }
+            each_run(2., true);
+            each_run(0.6, false);
+            // What is early for less than a piece, of whatever slots, beside line that prints with its layer stays with that line:
+            // the turns of a fill dip a little lower than its lines and came out as a row of 0.15 mm dots.
+            for (size_t i0 = 0; i0 < t.size();) {
+                size_t i1 = i0;
+                while (i1 + 1 < t.size() && (t[i1 + 1] < 0) == (t[i0] < 0)) ++ i1;
+                if (t[i0] >= 0 && (i0 > 0 || i1 + 1 < t.size())) {
+                    double len = 0.;
+                    for (size_t i = i0; i < i1; ++ i) len += (xy[ra + i + 1] - xy[ra + i]).norm();
+                    if (len < 0.4) std::fill(t.begin() + i0, t.begin() + i1 + 1, -1);
+                }
+                i0 = i1 + 1;
+            }
+            for (size_t i = 0; i < ends.size(); ++ i)
+                if (t[i] < 0) t[i] = ends[i];
+            return t;
+        };
         std::vector<std::vector<char>>              job_keep(jobs.size()); // empty: every sample is printed
         std::vector<double>                         job_top(jobs.size(), -1e30);
         std::vector<std::vector<Vec2d>>             job_xy(jobs.size());
@@ -3445,11 +4246,16 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 {
                     const double tmax = std::tan(P.max_angle * M_PI / 180.);
                     std::vector<char> bad(xy.size(), 0);
+                    const int Rq = p.runout.empty() ? 2 : 6;
                     for (size_t i = 0; i < xy.size(); ++ i) {
+                        bool on_runout = false;
+                        if (! p.runout.empty())
+                            for (const ExPolygon &e : p.runout[size_t(k)]) on_runout |= e.contains(Point::new_scale(xy[i]));
                         const int ci = int(std::lround((xy[i].x() - G.x0) / G.g)), cj = int(std::lround((xy[i].y() - G.y0) / G.g));
                         double best_d = 1e30, ref = 0.;
-                        for (int dj = -2; dj <= 2; ++ dj)
-                            for (int di = -2; di <= 2; ++ di) {
+                        for (int dj = -Rq; dj <= Rq; ++ dj)
+                            for (int di = -Rq; di <= Rq; ++ di) {
+                                if (! on_runout && (std::abs(di) > 2 || std::abs(dj) > 2)) continue;
                                 const int qa = ci + di, qb = cj + dj;
                                 if (qa < 0 || qa >= G.nx || qb < 0 || qb >= G.ny) continue;
                                 for (int v = G.first(qa, qb); v < G.last(qa, qb); ++ v) {
@@ -3459,7 +4265,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                     if (d < best_d) { best_d = d; ref = q.s; }
                                 }
                             }
-                        if (best_d < 1e29 && std::abs(z[i] - ref) > 0.5 * P.h + tmax * best_d)
+                        if (on_runout && best_d < 1e29)
+                            z[i] = ref - tmax * best_d; // the top carried on
+                        else if (best_d < 1e29 && std::abs(z[i] - ref) > 0.5 * P.h + tmax * best_d)
                             bad[i] = 1;
                         // Past the top's edge the surface falls away more steeply than the top; a sample there stays
                         // within the top's slope of its nearest cell (dome: a gap-fill end dipped 0.05 mm under the
@@ -3564,7 +4372,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                 m = std::max(m, hm[size_t(a) * ny + b]);
                             }
                         if (m > -1e30f && z[i] < double(m) - tol) {
-                            if (trim) {
+                            // (UNLAYERED_MOD: a gap line up to 0.4 layers lower is raised to its neighbour too: dropping it left the gap open,
+                            // a 0.25 mm groove along the middle of Benchy's bow rim)
+                            if (trim && z[i] < double(m) - 0.4 * P.h) {
                                 if (keep.empty()) keep.assign(xy.size(), 1);
                                 keep[i] = 0;
                             } else {
@@ -3608,8 +4418,15 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         if (len < 0.3)
                             continue;
                     }
-                    const std::vector<Vec2d>  xy(xy_all.begin() + ra, xy_all.begin() + rb + 1);
-                    const std::vector<double> z(z_all.begin() + ra, z_all.begin() + rb + 1);
+                    // cut where the print time changes; the pieces share the sample they meet at
+                    const std::vector<int> when = sample_slots(job.k, is_perimeter(job.role), xy_all, z_all, ra, rb);
+                    for (size_t w0 = 0; w0 < rb - ra;) {
+                    size_t w1 = w0 + 1;
+                    while (w1 < rb - ra && when[w1] == when[w0]) ++ w1;
+                    const int piece_slot = when[w0];
+                    const std::vector<Vec2d>  xy(xy_all.begin() + ra + w0, xy_all.begin() + ra + w1 + 1);
+                    const std::vector<double> z(z_all.begin() + ra + w0, z_all.begin() + ra + w1 + 1);
+                    w0 = w1;
                     // Constant flow (metering the first layer is complicated for very little gain). The planar
                     // part is the model sliced as if its top were T lower, so the gap under the first curved layer is one
                     // layer on average (h/2 .. 3h/2).
@@ -3657,7 +4474,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     if (std::any_of(flows.begin(), flows.end(), [](float f) { return std::abs(f - 1.f) > 1e-4f; }))
                         path->np_flow = std::move(flows);
                     lifted[j].push_back(std::move(path));
+                    lifted_slot[j].push_back(piece_slot);
                     job_top[j] = std::max(job_top[j], zt);
+                    }
                 }
             }
         });
@@ -3671,9 +4490,36 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             shell->entities.push_back(layer_k);
         }
         bool any = false;
+        if (std::getenv("NPTOP_DEBUG") != nullptr && n_top_early + n_top_late > 0)
+            std::fprintf(stderr, "np print times: top %d: %d ends of its top layer's walls early, %d later\n", pid, int(n_top_early), int(n_top_late));
+        size_t host_ri = 0;
+        while (host_ri < host->regions().size() && host->regions()[host_ri] != layerm) ++ host_ri;
         for (size_t j = 0; j < lifted.size(); ++ j)
-            for (std::unique_ptr<ExtrusionPath> &path : lifted[j]) {
+            for (size_t ip = 0; ip < lifted[j].size(); ++ ip) {
+                std::unique_ptr<ExtrusionPath> &path = lifted[j][ip];
                 stats.max_shell_z = std::max(stats.max_shell_z, job_top[j]);
+                if (const int t = lifted_slot[j][ip], l = t < 0 ? t : t % int(layers.size()); l >= 0 && host_ri < layers[size_t(l)]->regions().size()) {
+                    if (t != l) { // with another top's layers, at its host
+                        auto with = std::make_unique<ExtrusionEntityCollection>();
+                        with->no_sort = true;
+                        for (int k = 0; k < P.n; ++ k) {
+                            auto *c = new ExtrusionEntityCollection();
+                            c->no_sort = true;
+                            with->entities.push_back(c);
+                        }
+                        const coord_t dz = coord_t(scale_(hz - layers[size_t(l)]->print_z));
+                        for (Point3 &pt : path->polyline.points) pt.z() += dz;
+                        static_cast<ExtrusionEntityCollection *>(with->entities[size_t(jobs[j].k)])->entities.push_back(path.release());
+                        with_top.emplace_back(layers[size_t(l)]->regions()[host_ri], std::move(with));
+                        ++ stats.shell_paths;
+                        any = true;
+                        continue;
+                    }
+                    pieces.push_back({ l, host_ri, jobs[j].k, hz, std::move(path) });
+                    ++ stats.shell_paths;
+                    any = true;
+                    continue;
+                }
                 static_cast<ExtrusionEntityCollection *>(shell->entities[jobs[j].k])->entities.push_back(path.release());
                 ++ stats.shell_paths;
                 any = true;
@@ -3686,6 +4532,27 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             append(cov, offset(top_loop_lines, float(0.5 * ext_flow.scaled_width())));
             patch_cover[pid] = closing_ex(cov, float(0.5 * top_flow.scaled_spacing()));
             append(out.cover, patch_cover[pid]);
+        }
+        // UNLAYERED_MOD: staggered tops: a curved layer due before the host goes to its own layer (same region), heights from there.
+        for (int k = 0; k + 1 < P.n; ++ k) {
+            const int l = k_layer(pid, k);
+            auto     *src = static_cast<ExtrusionEntityCollection *>(shell->entities[size_t(k)]);
+            if (l >= p.host || src->entities.empty()) continue;
+            size_t ri = 0;
+            while (ri < host->regions().size() && host->regions()[ri] != layerm) ++ ri;
+            if (ri >= layers[size_t(l)]->regions().size()) continue;
+            const coord_t dz = coord_t(scale_(hz - layers[size_t(l)]->print_z));
+            auto e = std::make_unique<ExtrusionEntityCollection>();
+            e->no_sort = true;
+            for (int j = 0; j < P.n; ++ j) {
+                auto *c = new ExtrusionEntityCollection();
+                c->no_sort = true;
+                e->entities.push_back(c);
+            }
+            for (ExtrusionEntity *x : src->entities)
+                for (Point3 &pt : static_cast<ExtrusionPath *>(x)->polyline.points) pt.z() += dz;
+            static_cast<ExtrusionEntityCollection *>(e->entities[size_t(k)])->entities.swap(src->entities);
+            early.emplace_back(layers[size_t(l)]->regions()[ri], std::move(e));
         }
         shells.emplace_back(layerm, std::move(shell));
         shell_pid.push_back(pid);
@@ -3946,6 +4813,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (kvals.size() > 1 && ! c.empty()) ramped[l] = 1;
             append(cut[l], std::move(c));
         }
+        // under the run-out, as deep as under the top beside it (and past its end: less than a step is left there)
+        for (const auto &[m, a] : p.runout_cut)
+            for (int l = 0; l <= p.cut_host && l < int(layers.size()); ++ l)
+                if (layers[l]->slice_z + P.T > m)
+                    append(cut[l], layers[l]->slice_z < m + P.h ? a : ExPolygons());
     }
     // Hold-back: a held island leaves its layer (it is printed after its top's shell, see below). Only for a top that got a
     // shell: otherwise nothing would print it.
@@ -4228,7 +5100,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // Only within reach of a top curved bead: where no curved bead runs (a thin tip the footprint's opening dropped)
         // the stair is the visible top and stays. A stair less than 0.04 mm over the edge (under the contact tolerance)
         // stays too: Benchy's rim lost a layer standing 0.01 mm over the edge, a 0.25 mm dip.
-        const double     stair_tol = 0.04;
+        // (full depth: what the nozzle clears anywhere else, half a layer and 0.05: trimmed at 0.04 mm, the planar side lost
+        // whole steps beside an edge and its walls zigzagged there, 0.2-0.6 mm pits along Benchy's hull)
+        const double     stair_tol = by_height.empty() || std::getenv("NPTOP_STAIR_TIGHT") != nullptr ? 0.04 : 0.5 * P.h + 0.05;
         const ExPolygons reach = offset_ex(union_ex(out.cover), float(scale_(0.75 * nozzle)));
         for (int l = 0; l < int(layers.size()); ++ l) {
             const double pz = layers[l]->print_z;
@@ -4332,6 +5206,15 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         const BoundingBox b0 = get_extents(layers.front()->lslices);
         std::fprintf(stderr, "np probe: layer 0 bbox %.2f,%.2f .. %.2f,%.2f\n", unscale<double>(b0.min.x()), unscale<double>(b0.min.y()), unscale<double>(b0.max.x()), unscale<double>(b0.max.y()));
     }
+    // the curved tops' outlines: a planar edge along one lies on it
+    std::unique_ptr<AABBTreeLines::LinesDistancer<Line>> top_lines;
+    if (std::getenv("NPTOP_NO_SNAP") == nullptr) {
+        Lines tl;
+        for (const Patch &p : patches) {
+            append(tl, to_lines(p.fp0));
+        }
+        if (! tl.empty()) top_lines = std::make_unique<AABBTreeLines::LinesDistancer<Line>>(std::move(tl));
+    }
     {
         std::atomic<size_t> nclipped(0);
         tbb::parallel_for(tbb::blocked_range<int>(0, int(layers.size())), [&](const tbb::blocked_range<int> &range) {
@@ -4347,6 +5230,22 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 static const double cut_eps_mm = std::getenv("NPTOP_CUT_EPS") ? std::atof(std::getenv("NPTOP_CUT_EPS")) : 0.15;
                 ExPolygons       c   = opening_ex(union_ex(cut[l]), float(scale_(cut_eps_mm)));
                 if (c.empty()) continue;
+                auto dump_stage = [&](const char *kind, const ExPolygons &ee) {
+                    const char *dp = std::getenv("NPTOP_DEBUG_CUT");
+                    if (dp == nullptr) return;
+                    static std::mutex dmx3;
+                    std::lock_guard<std::mutex> lk(dmx3);
+                    if (FILE *f = std::fopen(dp, "a")) {
+                        for (const Polygon &e : to_polygons(ee)) {
+                            std::fprintf(f, "%s -1 %.3f 3", kind, layers[l]->print_z);
+                            for (const Point &pt : e.points) std::fprintf(f, " %.3f,%.3f", unscale<double>(pt.x()), unscale<double>(pt.y()));
+                            std::fprintf(f, "\n");
+                        }
+                        std::fclose(f);
+                    }
+                };
+                dump_stage("slice", layers[l]->lslices);
+                dump_stage("s0open", c);
                 // np_underfill: around a feature the top was carried on under, the planar layers under the top keep
                 // only what is more than a speck (the cut zones of the top's bands and the feature's walls leave walled
                 // slivers there, under the shell)
@@ -4369,8 +5268,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     Lines fl = to_lines(layers[l]->lslices);
                     append(fl, to_lines(sep));
                     const AABBTreeLines::LinesDistancer<Line> fd(std::move(fl));
-                    const ExPolygons left = smooth_free_edges(diff_ex(layers[l]->lslices, c), fd, ramped[l] ? ramp_sigma : edge_sigma);
+                    const ExPolygons left = smooth_free_edges(diff_ex(layers[l]->lslices, c), fd, ramped[l] ? ramp_sigma : edge_sigma, top_lines.get());
                     c = opening_ex(union_ex(diff_ex(layers[l]->lslices, left), sep), eps);
+                    dump_stage("s1smooth", c);
                     if (c.empty()) continue;
                 }
                 // UNLAYERED_MOD: what the cut leaves narrower than ~0.7 mm (no room for a wall loop) next to it goes too: two cut corners at the end of
@@ -4382,6 +5282,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     static const double close_mm = std::getenv("NPTOP_CUT_CLOSE") ? std::atof(std::getenv("NPTOP_CUT_CLOSE")) : 0.6;
                     const float r = ramped[l] ? float(scale_(close_mm)) : 0.f;
                     if (r > 0) c = intersection_ex(closing_ex(c, r), layers[l]->lslices);
+                    dump_stage("s2close", c);
                 }
                 if (std::getenv("NPTOP_NO_CUT_TABS") == nullptr) {
                     static const double tab_mm = std::getenv("NPTOP_CUT_TAB_R") ? std::atof(std::getenv("NPTOP_CUT_TAB_R")) : 0.35;
@@ -4680,24 +5581,82 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
 
     // Shells: the patches of one layer region merge into one shell, layer k of every patch together, so curved
     // layer k is one layer in the G-code. Kept aside; make_nonplanar_top() puts them into the fills after infill.
-    for (auto &[layerm, shell] : shells) {
+    // UNLAYERED_MOD: the staggered tops' early layers come last on their layer, after that layer's own tops and the islands held
+    // for them: those print flat at its height, under the early layers' highest points.
+    for (auto &e : with_top) shells.push_back(std::move(e));
+    const size_t n_own = shells.size();
+    // The pieces that print by their height: one collection per layer, before the early curved layers there (which lie on
+    // them), deepest curved layer first, the nearest piece next, from its nearer end.
+    {
+        std::map<std::pair<int, size_t>, std::vector<Piece *>> by_layer;
+        for (Piece &p : pieces) by_layer[{ p.l, p.region }].push_back(&p);
+        decltype(early) first;
+        for (auto &[key, ps] : by_layer) {
+            auto *c = new ExtrusionEntityCollection();
+            c->no_sort = true;
+            Point at(0, 0);
+            for (int k = 0; k < P.n; ++ k)
+                for (;;) {
+                    Piece *best = nullptr; double bd = std::numeric_limits<double>::max(); bool rev = false;
+                    for (Piece *p : ps) {
+                        if (! p->path || p->k != k) continue;
+                        const Point3 &a = p->path->polyline.points.front(), &b = p->path->polyline.points.back();
+                        const double da = (Point(a.x(), a.y()) - at).cast<double>().squaredNorm(), db = (Point(b.x(), b.y()) - at).cast<double>().squaredNorm();
+                        if (da < bd) { bd = da; best = p; rev = false; }
+                        if (db < bd && p->path->np_flow.empty()) { bd = db; best = p; rev = true; }
+                    }
+                    if (best == nullptr) break;
+                    Points3 &pts = best->path->polyline.points;
+                    if (rev) std::reverse(pts.begin(), pts.end());
+                    const coord_t dz = coord_t(scale_(best->host_z - layers[size_t(key.first)]->print_z));
+                    for (Point3 &pt : pts) pt.z() += dz;
+                    at = Point(pts.back().x(), pts.back().y());
+                    c->entities.push_back(best->path.release());
+                }
+            auto e = std::make_unique<ExtrusionEntityCollection>();
+            e->no_sort = true;
+            e->entities.push_back(c);
+            for (int k = 0; k < P.n; ++ k) {
+                auto *sep = new ExtrusionEntityCollection(); // (the early curved layers merge in behind)
+                sep->no_sort = true;
+                e->entities.push_back(sep);
+            }
+            first.emplace_back(layers[size_t(key.first)]->regions()[key.second], std::move(e));
+        }
+        if (std::getenv("NPTOP_DEBUG") != nullptr)
+            std::fprintf(stderr, "np print times: %zu pieces by height on %zu layers\n", pieces.size(), first.size());
+        // (every early shell starts with a place for them)
+        for (auto &e : early) {
+            auto *sep = new ExtrusionEntityCollection();
+            sep->no_sort = true;
+            e.second->entities.insert(e.second->entities.begin(), sep);
+        }
+        for (auto &e : first) shells.push_back(std::move(e));
+    }
+    for (auto &e : early) shells.push_back(std::move(e));
+    std::map<std::pair<size_t, size_t>, size_t> early_at; // layer, region -> index of its first early child
+    for (size_t si = 0; si < shells.size(); ++ si) {
+        auto &[layerm, shell] = shells[si];
         const size_t li = size_t(layerm->layer()->id());
         size_t ri = 0;
         for (size_t r = 0; r < layerm->layer()->regions().size(); ++ r)
             if (layerm->layer()->regions()[r] == layerm) ri = r;
         auto it = std::find_if(out.shells.begin(), out.shells.end(), [&](const NpCached::Shell &s) { return s.layer == li && s.region == ri; });
         if (it == out.shells.end()) {
+            if (si >= n_own) early_at[{ li, ri }] = 0;
             out.shells.push_back({ li, ri, std::move(shell) });
             continue;
         }
-        for (size_t k = 0; k < shell->entities.size(); ++ k) {
+        const size_t at = si < n_own ? 0 : early_at.emplace(std::make_pair(li, ri), it->shell->entities.size()).first->second;
+        for (size_t k0 = 0; k0 < shell->entities.size(); ++ k0) {
+            const size_t k = at + k0;
             // (held islands make shells of one layer region differ in their number of children)
-            if (k >= it->shell->entities.size()) {
+            while (k >= it->shell->entities.size()) {
                 auto *add = new ExtrusionEntityCollection();
                 add->no_sort = true;
                 it->shell->entities.push_back(add);
             }
-            auto *src = static_cast<ExtrusionEntityCollection *>(shell->entities[k]);
+            auto *src = static_cast<ExtrusionEntityCollection *>(shell->entities[k0]);
             auto *dst = static_cast<ExtrusionEntityCollection *>(it->shell->entities[k]);
             dst->entities.insert(dst->entities.end(), src->entities.begin(), src->entities.end());
             src->entities.clear();
