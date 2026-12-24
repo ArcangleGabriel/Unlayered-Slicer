@@ -33,6 +33,7 @@
 #include "IMEXHelpers.hpp"
 #include "GCode.hpp"
 #include "NonplanarTop.hpp"
+#include "NonplanarTopSlice.hpp"
 #include "Exception.hpp"
 #include "LifecycleEvents.hpp"
 #include "ExtrusionEntity.hpp"
@@ -10476,6 +10477,17 @@ static bool overhang_fan_active(float overlap, int overhang_fan_threshold, Extru
     return overlap_threshold >= 0.f && overlap <= overlap_threshold;
 }
 
+// UNLAYERED_MOD: gradual base -- the warped bottom under (x, y) of a planar layer under a curved band (see NonplanarZaaLimits::leaf)
+static bool np_leaf_bottom(const Layer *layer, double x, double y, double height, double &bottom)
+{
+    if (layer == nullptr || layer->object() == nullptr)
+        return false;
+    // (looked up each time: a cache by layer could outlive a re-slice that reuses the layer's address)
+    const std::shared_ptr<const NonplanarZaaLimits> cached = nonplanar_top_zaa_limits(*layer->object());
+    double top = 0., u = 0.;
+    return cached && cached->leaf(layer->id(), layer->print_z, height, x, y, top, bottom, u);
+}
+
 std::string GCode::_extrude(const ExtrusionPath &path, const std::string &path_description, double speed, const Transform3d &trafo)
 {
     std::string gcode;
@@ -11400,6 +11412,9 @@ std::string GCode::_extrude(const ExtrusionPath &path, const std::string &path_d
                         double extrusion_ratio = 1;
                         if (path.role() != erIroning && ! path.nonplanar_shell) {
                             extrusion_ratio = (path.height + z_diff) / path.height;
+                            // UNLAYERED_MOD: gradual base -- a warped layer's bottom is the warped top of the layer under it
+                            if (double bottom = 0.; path.z_contoured && np_leaf_bottom(m_layer, unscale_(line.b.x()), unscale_(line.b.y()), path.height, bottom))
+                                extrusion_ratio = std::clamp((m_layer->print_z + z_diff - bottom) / path.height, 0., 3.);
                         } else if (path.nonplanar_shell && np_seg < path.np_flow.size()) {
                             extrusion_ratio = path.np_flow[np_seg];
                         }

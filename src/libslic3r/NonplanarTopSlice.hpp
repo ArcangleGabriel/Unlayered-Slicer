@@ -23,6 +23,15 @@ public:
     // Under a curved band printed with or after layer layer_id: z = the band's bottom (S - T) at (x, y), the surface the
     // planar part is Z-contoured down to, exactly as a top surface is. False where no shell bead covers (x, y).
     virtual bool band_bottom(size_t layer_id, double x, double y, double &z) const = 0;
+    // UNLAYERED_MOD: smooth base. >= 0: the planar layer under a band is lowered onto the band's bottom even where Z contouring
+    // is off (only there, nothing else is contoured), never thinner than this (mm). < 0: only with Z contouring.
+    virtual double band_contour_min() const { return -1.; }
+    // UNLAYERED_MOD: gradual base -- under a band the planar layers are warped (NpFan in NonplanarTop.cpp): the layer with index
+    // layer_id (print_z, height) prints its point (x, y) at top, over its bottom at bottom (the warped top of the layer under it);
+    // u = the band's bottom there. False where no warp governs (x, y): the layer is flat there.
+    virtual bool leaf(size_t layer_id, double print_z, double height, double x, double y, double &top, double &bottom, double &u) const { return false; }
+    // the thinnest a warped layer is kept at under the band
+    virtual double leaf_min() const { return 0.; }
 };
 // nullptr when the object has no curved shells.
 std::shared_ptr<const NonplanarZaaLimits> nonplanar_top_zaa_limits(const PrintObject &object);

@@ -5821,6 +5821,16 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comSimple;
     def->set_default_value(new ConfigOptionBool(true));
 
+    def = this->add("nonplanar_gradual_base", coBool);
+    def->label    = L("Gradual base under curved tops");
+    def->category = L("Quality");
+    def->tooltip  = L("The flat layers under a curved top no longer stop in steps below it: each one bends up toward the "
+                      "curved top's slope, more the closer it is to it, and gets thinner at the low end, so the last of them "
+                      "meet the curved layers without stairs or air gaps. How many layers bend is found per spot from the "
+                      "room under the top (down to the floor a rim stands on). Experimental: check the preview.");
+    def->mode     = comSimple;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("nonplanar_nozzle_tip_diameter", coFloat);
     def->label    = L("Nozzle tip diameter");
     def->category = L("Quality");

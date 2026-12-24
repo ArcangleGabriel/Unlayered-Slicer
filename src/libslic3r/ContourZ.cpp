@@ -29,6 +29,8 @@ struct ContourZSurface
     const std::vector<Layer::ContourZCeiling> &ceilings;
     // UNLAYERED_MOD: nonplanar layers -- curved shell material near the paths (nullptr: none).
     const NonplanarZaaLimits                  *np = nullptr;
+    // UNLAYERED_MOD: smooth base -- a region without Z contouring: only the band's bottom is followed (np->band_contour_min())
+    bool                                       band_only = false;
 
     struct Hit
     {
@@ -95,7 +97,7 @@ static bool contour_extrusion_path(LayerRegion *region, const ContourZSurface &s
 	coordf_t mesh_slice_z = layer->slice_z + surface.mesh.ground_level();
     BOOST_LOG_TRIVIAL(info) << "contour_extrusion_path: mesh_slice_z=" << mesh_slice_z << " ground_level=" << surface.mesh.ground_level();
 
-	coordf_t min_z = region->region().config().zaa_min_z;
+	coordf_t min_z = surface.band_only ? coordf_t(surface.np->band_contour_min()) : coordf_t(region->region().config().zaa_min_z);
 
 	const Points3 &points = path.polyline.points;
 	double resolution_mm = 0.1;
@@ -152,16 +154,42 @@ static bool contour_extrusion_path(LayerRegion *region, const ContourZSurface &s
             // is the band's bottom (S - T): lower onto it, as a top surface is contoured; never raise.
             // (Only a band reaching this layer: one wholly above it -- a Benchy cabin roof 30 mm over the deck -- would only
             // block the normal contouring below, leaving the deck under the roof 0.1 mm higher than beside it.)
-            if (double band_z = 0.; surface.np != nullptr && surface.np->band_bottom(layer->id(), x, y, band_z) &&
-                                    band_z < layer->print_z - EPSILON) {
-                double d = std::min(0., band_z - layer->print_z);
-                d        = std::max(d, -(height - min_z));
+            // UNLAYERED_MOD: gradual base -- under a band the layer is warped (bent up toward the band's bottom U): it prints at
+            // its warped height, never over U, and the top one of the column (within the thinnest kept under U) reaches U.
+            if (double top = 0., bot = 0., u = 0.; surface.np != nullptr &&
+                                                  surface.np->leaf(layer->id(), layer->print_z, height, x, y, top, bot, u)) {
+                double band_z = 0.;
+                if (surface.np->band_bottom(layer->id(), x, y, band_z)) u = band_z;
+                if (top > u || u - top < surface.np->leaf_min()) top = u;
+                top = std::max(top, bot + 0.02);
+                double d = top - layer->print_z;
+                if (double z_floor = 0.; d < 0.) {
+                    bool no_raise = false;
+                    if (surface.np->query(layer->id(), layer->print_z, x, y, z_floor, no_raise) && layer->print_z + d < z_floor)
+                        d = std::min(0., z_floor - layer->print_z);
+                }
                 if (std::abs(d) > EPSILON)
                     was_contoured = true;
                 add_point({p.x(), p.y(), d}, i == 0);
                 continue;
             }
-            if (! contoured_role) {
+            if (double band_z = 0.; surface.np != nullptr && surface.np->band_bottom(layer->id(), x, y, band_z) &&
+                                    band_z < layer->print_z - EPSILON) {
+                double d = std::min(0., band_z - layer->print_z);
+                d        = std::max(d, -(height - min_z));
+                // UNLAYERED_MOD: nor into shell material printed before this layer within the nozzle's reach (a lower curved
+                // layer printed by its height): the band branch skipped the check below and pressed 0.19 mm into it
+                if (double z_floor = 0.; d < 0.) {
+                    bool no_raise = false;
+                    if (surface.np->query(layer->id(), layer->print_z, x, y, z_floor, no_raise) && layer->print_z + d < z_floor)
+                        d = std::min(0., z_floor - layer->print_z);
+                }
+                if (std::abs(d) > EPSILON)
+                    was_contoured = true;
+                add_point({p.x(), p.y(), d}, i == 0);
+                continue;
+            }
+            if (! contoured_role || surface.band_only) {
                 add_point({p.x(), p.y(), 0.}, i == 0);
                 continue;
             }
@@ -245,6 +273,24 @@ static bool contour_extrusion_path(LayerRegion *region, const ContourZSurface &s
 			}
 
             add_point({p.x(), p.y(), d}, i == 0);
+        }
+    }
+
+    // UNLAYERED_MOD: nonplanar layers -- one point left at the layer's height between points lowered onto a band (a cell between
+    // the beads of the band over it that only another band covered) stood 0.19 mm up into the lowest curved layer printed over
+    // it: a point over both its neighbours by more than 0.05 mm, both within 0.15 mm, goes to the higher of them.
+    if (surface.np != nullptr && was_contoured && contoured_points.size() >= 3) {
+        for (size_t k = 1; k + 1 < contoured_points.size(); ++ k) {
+            const Vec3d &a = contoured_points[k - 1], &b = contoured_points[k], &c = contoured_points[k + 1];
+            const double top = std::max(a.z(), c.z());
+            if (b.z() > top + 0.05 && (b.head<2>() - a.head<2>()).norm() < 0.15 && (c.head<2>() - b.head<2>()).norm() < 0.15)
+                contoured_points[k].z() = top;
+        }
+        // (and an end point over the point beside it)
+        for (size_t k : { size_t(0), contoured_points.size() - 1 }) {
+            const Vec3d &b = contoured_points[k], &a = contoured_points[k == 0 ? 1 : k - 1];
+            if (b.z() > a.z() + 0.05 && (b.head<2>() - a.head<2>()).norm() < 0.15)
+                contoured_points[k].z() = a.z();
         }
     }
 
@@ -341,8 +387,16 @@ void Layer::make_contour_z(const sla::IndexedMesh &mesh, const std::vector<Conto
     const std::shared_ptr<const NonplanarZaaLimits> np = this->object() != nullptr ? nonplanar_top_zaa_limits(*this->object()) : nullptr;
     const ContourZSurface surface{mesh, ceilings, np.get()};
 	for (LayerRegion *region : this->regions()) {
-        if (!region->region().config().zaa_enabled)
+        if (!region->region().config().zaa_enabled) {
+            // UNLAYERED_MOD: smooth base -- the planar layer under a curved band only
+            if (np != nullptr && np->band_contour_min() >= 0.) {
+                ContourZSurface band_surface{mesh, ceilings, np.get()};
+                band_surface.band_only = true;
+                handle_extrusion_collection(region, band_surface, region->fills, {});
+                handle_extrusion_collection(region, band_surface, region->perimeters, {});
+            }
             continue;
+        }
 
         // UNLAYERED_MOD: nonplanar layers -- with curved shells every fill and wall path is offered: the layer under a band
         // is lowered onto it whatever its role (solid infill, gap fill, bridges as well).

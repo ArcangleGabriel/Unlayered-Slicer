@@ -699,6 +699,81 @@ double planar_top_below(const std::vector<double> &print_zs, double z)
 
 // Curved shells built at slice time (with the slice-level clip), put into the fills by make_nonplanar_top() after
 // infill. Keyed by the PrintObject; valid while its layers are the ones they were built for.
+// UNLAYERED_MOD: gradual base. Under a curved band the planar layers bend up toward it instead of stepping up to it: a
+// layer at nominal height z is printed at psi(z), a warp of the column's height that is the identity a depth D under the
+// band's bottom U and flattens the layers toward U above that. In depth d = U - z: the layers are q(d) = rho + (1 - rho) d / D
+// of their height thick (rho at U, a full layer at D), so they lean toward U's slope by 1 - q (most at the top, none at D),
+// and the layers that end against U end where their bottom is a hair under it: no steps, no air under the band. Per node of
+// the analysis grid (a top's column): U, D, rho; psi between the columns is the weighted mean of their warps (continuous).
+struct NpFan
+{
+    double x0 = 0, y0 = 0, g = 0.25;
+    int    nx = 0, ny = 0;
+    std::vector<int> head, cnt; // the grid's columns
+    struct Node { float U = 0, D = 0, rho = 1, lo = 0, hi = 0, bot = 0, top = 0; bool fan = false, mat = false; };
+    std::vector<Node> nodes;    // per grid node
+    double h = 0.2, tmin = 0.08;
+    static double warp(const Node &n, double z)
+    {
+        if (! n.fan || n.rho >= 1.f || n.D <= 0.f) return z;
+        const double D = n.D, rho = n.rho, d = n.U - z;
+        if (d >= D) return z;
+        if (d >= 0.) return n.U - D + rho * (D - d) + (1. - rho) * (D * D - d * d) / (2. * D);
+        return n.U - (1. - rho) * D / 2. - rho * d;
+    }
+    // top: the nominal level whose warp reaches U
+    static double nominal_top(const Node &n) { return n.fan && n.rho < 1.f ? n.U + (1. - n.rho) * n.D / (2. * n.rho) : n.U; }
+    // The height nominal level z prints at, (x, y) in the slice frame; false where no fan node governs it.
+    bool psi(double x, double y, double z, double &out, double *U = nullptr) const
+    {
+        const double fx = (x - x0) / g, fy = (y - y0) / g;
+        const int    i0 = int(std::floor(fx)), j0 = int(std::floor(fy));
+        double sw = 0., sz = 0., su = 0., swf = 0.;
+        for (int dj = 0; dj <= 1; ++ dj)
+            for (int di = 0; di <= 1; ++ di) {
+                const int i = i0 + di, j = j0 + dj;
+                if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
+                const double w = (di ? fx - i0 : 1. - (fx - i0)) * (dj ? fy - j0 : 1. - (fy - j0));
+                if (w <= 1e-9) continue;
+                const int c = j * nx + i;
+                const Node *best = nullptr, *mat = nullptr;
+                for (int v = head[size_t(c)]; v < head[size_t(c)] + cnt[size_t(c)]; ++ v) {
+                    const Node &n = nodes[size_t(v)];
+                    if (n.fan && z >= n.lo && z <= n.hi) { best = &n; break; }
+                    if (n.mat && z >= n.bot - 1e-6 && z <= n.top + 1e-6) mat = &n;
+                }
+                if (best != nullptr) { sw += w; swf += w; sz += w * warp(*best, z); su += w * best->U; }
+                else if (mat != nullptr) { sw += w; sz += w * z; }
+            }
+        // A point no corner's node spans at z (the model's edge between columns, under a roof's rim) takes the nodes within two
+        // columns, by inverse squared distance: it printed flat beside warped points, a step of 0.4 mm into the band over it.
+        if (sw <= 0.) {
+            for (int dj = -1; dj <= 2; ++ dj)
+                for (int di = -1; di <= 2; ++ di) {
+                    const int i = i0 + di, j = j0 + dj;
+                    if (i < 0 || j < 0 || i >= nx || j >= ny) continue;
+                    const double dd = std::hypot(fx - i, fy - j);
+                    if (dd > 2.) continue;
+                    const double w = 1. / (dd * dd + 0.05);
+                    const int c = j * nx + i;
+                    const Node *best = nullptr, *mat = nullptr;
+                    for (int v = head[size_t(c)]; v < head[size_t(c)] + cnt[size_t(c)]; ++ v) {
+                        const Node &n = nodes[size_t(v)];
+                        if (n.fan && z >= n.lo && z <= n.hi) { best = &n; break; }
+                        if (n.mat && z >= n.bot - 1e-6 && z <= n.top + 1e-6) mat = &n;
+                    }
+                    if (best != nullptr) { sw += w; swf += w; sz += w * warp(*best, z); su += w * best->U; }
+                    else if (mat != nullptr) { sw += w; sz += w * z; }
+                }
+        }
+        // (any warped corner counts: a cut-off made a point next to warped ones print flat, a step of up to 0.4 mm)
+        if (swf <= 0. || sw <= 0.) return false;
+        out = sz / sw;
+        if (U != nullptr) *U = su / swf;
+        return true;
+    }
+};
+
 struct NpCached
 {
     struct Shell { size_t layer; size_t region; std::unique_ptr<ExtrusionEntityCollection> shell; };
@@ -710,6 +785,7 @@ struct NpCached
     std::vector<ExPolygons>    held_under; // per layer: where it stands on a held island printed with a shell (not the clipped layer below)
     std::vector<ExPolygons>    held_above; // per layer: held islands on the layer above (printed later), so not a real top here
     std::shared_ptr<const NonplanarZaaLimits> zaa; // Z contouring limits beside the shells
+    std::shared_ptr<const NpFan>              fan; // gradual base (nullptr: off)
 };
 
 // Shell material per 0.1 mm cell, already grown by the nozzle's reach: (host layer, highest z) pairs.
@@ -722,7 +798,27 @@ public:
     // Per cell directly under a shell bead (half its width, no nozzle reach): (host layer, lowest bead z). The band's
     // bottom there is that bead's z less one layer: S - T where all n curved layers are printed.
     std::vector<std::vector<std::pair<int, float>>> band;
+    // Per cell within the nozzle face's reach of a shell bead (kReachFace past its centre): (host layer, lowest bead z). A planar
+    // point printed before that host is never higher than this plus kReachUp (smooth base): the bead's nozzle face passes over it.
+    std::vector<std::vector<std::pair<int, float>>> reach;
+    static constexpr double kReachFace = 0.45, kReachUp = 0.1;
     double layer_h = 0.2;
+    std::vector<double> layer_z; // print_z per layer id
+    // A band is the one over a layer only if its bottom is within this of the layer's top: a cell between the beads of the band
+    // just over the layer that only had a band far above it (the cabin roof, 25 mm up) left a point of the layer at its height,
+    // a spike 0.19 mm into the lowest curved layer printed over it.
+    static constexpr double kBandNear = 2.;
+    bool band_near(size_t layer_id, float zl) const { return layer_id >= layer_z.size() || double(zl) - layer_h <= layer_z[layer_id] + kBandNear; }
+    double band_min = -1.; // smooth base (see band_contour_min)
+    double band_contour_min() const override { return band_min; }
+    std::shared_ptr<const NpFan> fan;
+    bool leaf(size_t, double print_z, double height, double x, double y, double &top, double &bottom, double &u) const override
+    {
+        if (! fan || ! fan->psi(x, y, print_z, top, &u)) return false;
+        if (! fan->psi(x, y, print_z - height, bottom)) bottom = print_z - height;
+        return true;
+    }
+    double leaf_min() const override { return fan ? fan->tmin : 0.; }
 
     bool band_bottom(size_t layer_id, double x, double y, double &z) const override
     {
@@ -732,10 +828,32 @@ public:
         bool found = false;
         z = 1e30;
         for (const auto &[l, zl] : band[size_t(j) * nx + i])
-            if (size_t(l) >= layer_id) {
+            if (size_t(l) >= layer_id && band_near(layer_id, zl)) {
                 z     = std::min(z, double(zl) - layer_h);
                 found = true;
             }
+        // UNLAYERED_MOD: a gap in the band's cells (between lines, at their ends and turns, short of the outline; or only a lower
+        // top's band there) takes the band of the nearest cell within 0.4 mm that has one: a planar layer kept there by its bottom
+        // stayed at its own height, 0.19 mm up in the lowest curved layer printed over it (smooth base, Z contouring)
+        if (found && band_min >= 0. && ! reach.empty()) {
+            for (const auto &[l, zl] : reach[size_t(j) * nx + i])
+                if (size_t(l) >= layer_id) z = std::min(z, double(zl) + kReachUp);
+        }
+        if (! found) {
+            const int R = 4;
+            int bd = 1 << 30;
+            for (int dj = -R; dj <= R; ++ dj)
+                for (int di = -R; di <= R; ++ di) {
+                    const int a = i + di, b = j + dj, d2 = di * di + dj * dj;
+                    if (a < 0 || b < 0 || a >= nx || b >= ny || d2 > R * R || d2 > bd) continue;
+                    double zz = 1e30; bool f = false;
+                    for (const auto &[l, zl] : band[size_t(b) * nx + a])
+                        if (size_t(l) >= layer_id && band_near(layer_id, zl)) { zz = std::min(zz, double(zl) - layer_h); f = true; }
+                    if (! f) continue;
+                    if (d2 < bd) { bd = d2; z = zz; } else z = std::min(z, zz);
+                    found = true;
+                }
+        }
         return found;
     }
 
@@ -758,6 +876,26 @@ public:
         return true;
     }
 };
+
+// UNLAYERED_MOD: gradual base (nonplanar_gradual_base, an object setting)
+static bool np_gradual_setting(const PrintObject &object)
+{
+    return object.config().nonplanar_gradual_base.value;
+}
+// The warp of the layers under a band (NpFan); NPTOP_FAN=0/1 overrides the setting (testing).
+static bool np_gradual_base(const PrintObject &object)
+{
+    static const char *e = std::getenv("NPTOP_FAN");
+    return e != nullptr ? std::atoi(e) != 0 : np_gradual_setting(object);
+}
+
+// UNLAYERED_MOD: smooth base (see band_contour_min), part of the gradual base: the thinnest the planar layer under a band is
+// kept at (it is contoured down onto the band's bottom), or -1 when off. NPTOP_SMOOTH_BASE=<mm> overrides (< 0: off).
+static double np_smooth_base_min(const PrintObject &object)
+{
+    static const char *e = std::getenv("NPTOP_SMOOTH_BASE");
+    return e != nullptr ? std::atof(e) : np_gradual_setting(object) ? 0.06 : -1.;
+}
 
 std::shared_ptr<const NonplanarZaaLimits> np_build_zaa(const PrintObject &object, const NpCached &c)
 {
@@ -799,8 +937,14 @@ std::shared_ptr<const NonplanarZaaLimits> np_build_zaa(const PrintObject &object
     m->nx = int(std::ceil((xb - xa + 2. * rmax) / m->cell)) + 3;
     m->ny = int(std::ceil((yb - ya + 2. * rmax) / m->cell)) + 3;
     m->v.assign(size_t(m->nx) * m->ny, {});
+    // (the thinnest the contour may take a planar path to: below the minimum it is kept by, so a point the band dips under more
+    // than that fades out rather than stand up into the band's lowest beads)
+    m->band_min = np_smooth_base_min(object) >= 0. ? [] { const char *e = std::getenv("NPTOP_SMOOTH_CLAMP"); return e ? std::atof(e) : 0.02; }() : -1.;
     m->band.assign(size_t(m->nx) * m->ny, {});
+    if (m->band_min >= 0.) m->reach.assign(size_t(m->nx) * m->ny, {});
     m->layer_h = object.config().layer_height.value;
+    for (const Layer *l : object.layers()) m->layer_z.push_back(l->print_z);
+    m->fan = c.fan;
     for (const S &s : samples) {
         const int ci = int(std::floor((s.x - m->x0) / m->cell)), cj = int(std::floor((s.y - m->y0) / m->cell));
         const int R  = int(std::ceil(s.r / m->cell));
@@ -814,6 +958,19 @@ std::shared_ptr<const NonplanarZaaLimits> np_build_zaa(const PrintObject &object
                 if (it == e.end()) e.emplace_back(s.l, float(s.z));
                 else it->second = std::max(it->second, float(s.z));
             }
+        if (! m->reach.empty()) {
+            const int Rr = int(std::ceil(NpZaaMap::kReachFace / m->cell));
+            for (int dj = -Rr; dj <= Rr; ++ dj)
+                for (int di = -Rr; di <= Rr; ++ di) {
+                    const int i = ci + di, j = cj + dj;
+                    if (i < 0 || j < 0 || i >= m->nx || j >= m->ny) continue;
+                    if (std::hypot(m->x0 + (i + 0.5) * m->cell - s.x, m->y0 + (j + 0.5) * m->cell - s.y) > NpZaaMap::kReachFace) continue;
+                    auto &e  = m->reach[size_t(j) * m->nx + i];
+                    auto  it = std::find_if(e.begin(), e.end(), [&s](const std::pair<int, float> &q) { return q.first == s.l; });
+                    if (it == e.end()) e.emplace_back(s.l, float(s.z));
+                    else it->second = std::min(it->second, float(s.z));
+                }
+        }
         // The band table: only under the bead itself.
         const double rb = s.r - nozzle;
         const int    Rb = int(std::ceil(rb / m->cell));
@@ -4187,6 +4344,96 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
         }
 
+        // UNLAYERED_MOD: blend (see "blend" in the lift): the top B of the planar layers under this top, on a 0.1 mm raster over its
+        // toolpaths, among the nodes of the same ramp step. Followed as it is, a planar step's riser was a jump in the curved layers
+        // over it, and the nozzle face of a line on the lower side brushed the line beside it on the higher side by 0.17 mm.
+        static const bool   no_blend = std::getenv("NPTOP_NO_BLEND") != nullptr;
+        static const double blend_slope = [] { const char *e = std::getenv("NPTOP_BLEND_SLOPE"); return e ? std::atof(e) : 0.; }();
+        static const int    blend_mode_env = [] { const char *e = std::getenv("NPTOP_BLEND_MODE"); return e ? std::atoi(e) : -1; }();
+        static const double blend_r     = [] { const char *e = std::getenv("NPTOP_BLEND_R"); return e ? std::atof(e) : 0.4; }();
+        static const double absorb_lo   = [] { const char *e = std::getenv("NPTOP_ABSORB_LO"); return e ? std::atof(e) : 0.4; }();
+        static const double absorb_hi   = [] { const char *e = std::getenv("NPTOP_ABSORB_HI"); return e ? std::atof(e) : 1.6; }();
+        // smooth base: the planar part is contoured down onto S - T (see band_contour_min), where it is kept from its bottom
+        // up: only the absorb mode goes with it (the curved layers keep their depth)
+        const double sb_min_l = np_smooth_base_min(object);
+        const double sb_shift = sb_min_l >= 0. ? -0.5 * P.h + std::clamp(sb_min_l, 0., 0.5 * P.h) : 0.;
+        // With the gradual base the lowest curved layer takes up what is left between it and the planar top under it (absorb,
+        // mode 3); off, nothing changes (the other modes are experiments, NPTOP_BLEND_MODE)
+        const int  blend_mode = blend_mode_env >= 0 ? blend_mode_env : sb_min_l >= 0. ? 3 : -1;
+        const bool blend = ! no_blend && blend_mode >= 0 && ! (P.region != nullptr && P.region->zaa_enabled.value) && (sb_min_l < 0. || blend_mode == 3);
+        struct BRaster { double x0 = 0, y0 = 0, g = 0.1; int nx = 0, ny = 0; std::vector<float> b; std::vector<signed char> c, km; } br;
+        if (blend && ! jobs.empty()) {
+            BoundingBox bb;
+            for (const Job &job : jobs) for (const Point &pt : job.pts) bb.merge(pt);
+            br.x0 = unscale<double>(bb.min.x()) - 0.6; br.y0 = unscale<double>(bb.min.y()) - 0.6;
+            br.nx = int(std::ceil((unscale<double>(bb.max.x()) + 0.6 - br.x0) / br.g)) + 1;
+            br.ny = int(std::ceil((unscale<double>(bb.max.y()) + 0.6 - br.y0) / br.g)) + 1;
+            std::vector<float> raw(size_t(br.nx) * br.ny, std::numeric_limits<float>::quiet_NaN());
+            br.c.assign(raw.size(), -1);
+            br.km.assign(raw.size(), -1);
+            const double s_lo = p.smin_lift - P.h, s_hi = p.smax + P.h;
+            tbb::parallel_for(tbb::blocked_range<int>(0, br.ny), [&](const tbb::blocked_range<int> &rr) {
+                for (int jy = rr.begin(); jy < rr.end(); ++ jy)
+                    for (int ix = 0; ix < br.nx; ++ ix) {
+                        const Vec2d q(br.x0 + ix * br.g, br.y0 + jy * br.g);
+                        const int ci = int(std::lround((q.x() - G.x0) / G.g)), cj = int(std::lround((q.y() - G.y0) / G.g));
+                        double bd = 1e30; int c = -1, km = -1;
+                        for (int dj = -2; dj <= 2; ++ dj)
+                            for (int di = -2; di <= 2; ++ di) {
+                                const int qa = ci + di, qb = cj + dj;
+                                if (! G.inside(qa, qb)) continue;
+                                for (int v = G.first(qa, qb); v < G.last(qa, qb); ++ v) {
+                                    const Cell &cl = G.cells[v];
+                                    if (! cl.ok || (cl.patch != pid && cov_of[size_t(v)] != pid)) continue;
+                                    const double d = std::hypot(G.cx(qa) - q.x(), G.cy(qb) - q.y());
+                                    if (d < bd) { bd = d; c = cl.kclip; km = cl.kmin; }
+                                }
+                            }
+                        if (c < 0) continue;
+                        const double S = surface_in(q, s_lo, s_hi, patch_lower[pid] != 0);
+                        if (std::isnan(S)) continue;
+                        const double zc = S - (P.n - c) * P.h; // a planar layer is kept up to slice_z <= zc
+                        const int    L  = int(std::upper_bound(slice_zs.begin(), slice_zs.end(), zc - sb_shift + 1e-6) - slice_zs.begin()) - 1;
+                        if (L < 0) continue;
+                        const size_t id = size_t(jy) * br.nx + ix;
+                        // (smooth base: kept from its bottom + the minimum up, and lowered onto zc)
+                        raw[id] = float(sb_min_l >= 0. ? std::min(layers[size_t(L)]->print_z, zc) : layers[size_t(L)]->print_z);
+                        br.c[id] = (signed char) c;
+                        br.km[id] = (signed char) km;
+                    }
+            });
+            br.b.assign(raw.size(), std::numeric_limits<float>::quiet_NaN());
+            // A cone over the steps: B(p) = max over q of B(q) - tan(a) |p - q|, a the max angle (NPTOP_BLEND_SLOPE, degrees). The
+            // lowest curved layer then rises over the lower step to the corner of the next one at no more than the slope the head
+            // is planned for (the layers over it even less), and never dips into a step (it is never under B itself).
+            const double ta = std::tan(std::clamp(blend_slope > 0. ? blend_slope : P.max_angle, 1., 60.) * M_PI / 180.);
+            const int    R  = std::max(1, int(std::ceil(1.05 * P.h / ta / br.g)));
+            const int    Rmean = std::max(1, int(std::lround(blend_r / br.g)));
+            tbb::parallel_for(tbb::blocked_range<int>(0, br.ny), [&](const tbb::blocked_range<int> &rr) {
+                for (int jy = rr.begin(); jy < rr.end(); ++ jy)
+                    for (int ix = 0; ix < br.nx; ++ ix) {
+                        const size_t id = size_t(jy) * br.nx + ix;
+                        if (std::isnan(raw[id])) continue;
+                        float m = raw[id];
+                        double sum = 0.; int cnt = 0;
+                        const int Rm = blend_mode == 3 ? 0 : blend_mode == 0 ? R : Rmean;
+                        for (int dj = -Rm; dj <= Rm; ++ dj)
+                            for (int di = -Rm; di <= Rm; ++ di) {
+                                const int a = ix + di, b = jy + dj;
+                                if (a < 0 || b < 0 || a >= br.nx || b >= br.ny) continue;
+                                const size_t q = size_t(b) * br.nx + a;
+                                if (std::isnan(raw[q]) || br.c[q] != br.c[id]) continue;
+                                if (blend_mode == 0) {
+                                    if (raw[q] > m) m = std::max(m, float(raw[q] - ta * br.g * std::sqrt(double(di * di + dj * dj))));
+                                } else if (di * di + dj * dj <= Rm * Rm) { sum += raw[q]; ++ cnt; }
+                            }
+                        if (blend_mode == 3) m = raw[id];
+                        else if (blend_mode == 1) m = std::max(raw[id], float(sum / cnt));
+                        else if (blend_mode == 2) m = float(sum / cnt);
+                        br.b[id] = m;
+                    }
+            });
+        }
         // Lift every toolpath (in parallel): samples and heights first, then one path per toolpath, metered per segment.
         std::vector<std::vector<std::unique_ptr<ExtrusionPath>>> lifted(jobs.size());
         std::vector<std::vector<int>> lifted_slot(jobs.size()); // per path: the layer it prints after by height, -1: with its curved layer
@@ -4374,6 +4621,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         std::vector<double>                         job_top(jobs.size(), -1e30);
         std::vector<std::vector<Vec2d>>             job_xy(jobs.size());
         std::vector<std::vector<double>>            job_z(jobs.size());
+        std::vector<std::vector<float>>             job_t(jobs.size()); // per sample: the curved layers' local thickness / h (empty: h)
         const double tlim_env = std::tan(std::min(89., P.max_angle + 3.) * M_PI / 180.);
         // (after a raise the envelope is a little flatter: a raised run lies on the envelope slope over its whole
         // length, and the G-code rounding of a long chord must not tip it over the limit)
@@ -4423,6 +4671,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 }
                 for (double &v : z)
                     if (std::isnan(v)) v = p.smax;
+                const std::vector<double> z_mesh = z; // the surface as sampled (the planar cut is sliced from the mesh)
+                const std::vector<char>   z_good = good;
                 // Spikes (audit P0: an outline sample hit a higher part of the same top, 0.33-0.40 mm over 0.1 mm): a sample
                 // is checked against the top's own cells around it and against its neighbours on the path, and an outlier
                 // is re-interpolated from the good samples either side.
@@ -4484,8 +4734,52 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // another part of the surface): no segment may be steeper than the max angle + 3 deg. Only ever raised (the
                 // upper envelope), so a step is bridged a little above the surface instead of dipping into material.
                 upper_envelope(xy, z, tlim_env);
-                for (double &v : z)
-                    v -= depth;
+                // UNLAYERED_MOD: blend. The planar layers under a top stop where the surface is (n - kclip) h above their slice
+                // plane: their top B steps by a layer along a slope, up to half a layer above or below S - (n - kclip) h. Curved
+                // layers at fixed depths left that as air (or a squeeze) under the lowest one, a sawtooth of wedges under every
+                // sloped rim. Instead the height from B to the surface is shared out evenly among the curved layers over it:
+                // the lowest one starts exactly on the planar steps, each one above it follows them less and the top one is the
+                // surface, every layer (B to S) / (n - kclip) thick, 0.83 to 1.17 h, metered to that. A layer moves at most h/6
+                // per layer under the top from where it was, well within the clearance planned for. B is smoothed along the
+                // path over a bead (the step's riser). NPTOP_NO_BLEND=1: fixed depths, constant flow, as before.
+                std::vector<float> &tt = job_t[j];
+                if (blend && ! br.b.empty() && job.role != erIroning) {
+                    const size_t ns = xy.size();
+                    std::vector<double> Bs(ns, std::numeric_limits<double>::quiet_NaN());
+                    std::vector<int>    cc(ns, -1);
+                    for (size_t i = 0; i < ns; ++ i) {
+                        const int ix = int(std::lround((xy[i].x() - br.x0) / br.g)), jy = int(std::lround((xy[i].y() - br.y0) / br.g));
+                        if (ix < 0 || jy < 0 || ix >= br.nx || jy >= br.ny) continue;
+                        const size_t id = size_t(jy) * br.nx + ix;
+                        if (std::isnan(br.b[id]) || br.c[id] > k) continue;
+                        Bs[i] = br.b[id]; cc[i] = br.c[id];
+                    }
+                    tt.assign(ns, 1.f);
+                    if (blend_mode == 3) {
+                        // absorb: every layer stays at its depth; the lowest one over a node reaches down to the planar top B
+                        // under it, metered to that gap (the planar steps' wedges filled with plastic, no Z moved)
+                        for (size_t i = 0; i < ns; ++ i) {
+                            z[i] -= depth;
+                            const int ix = int(std::lround((xy[i].x() - br.x0) / br.g)), jy = int(std::lround((xy[i].y() - br.y0) / br.g));
+                            if (ix < 0 || jy < 0 || ix >= br.nx || jy >= br.ny) continue;
+                            const size_t id = size_t(jy) * br.nx + ix;
+                            if (std::isnan(br.b[id]) || br.km[id] != k) continue;
+                            tt[i] = float(std::clamp((z[i] - double(br.b[id])) / P.h, absorb_lo, absorb_hi));
+                        }
+                    } else
+                    for (size_t i = 0; i < ns; ++ i) {
+                        double t = P.h;
+                        if (! std::isnan(Bs[i])) {
+                            // (clamped, never dropped back to h: a fallback to the fixed depth dropped a layer by a sixth of
+                            // a layer where B came close to the surface, under the lines beside it)
+                            t = std::clamp((z[i] - Bs[i]) / double(P.n - cc[i]), 0.6 * P.h, 1.4 * P.h);
+                        }
+                        tt[i] = float(t / P.h);
+                        z[i] -= (P.n - 1 - k) * t;
+                    }
+                } else
+                    for (double &v : z)
+                        v -= depth;
                 // A closed loop starts (and ends) at its flattest point: a seam on a slope shows as a step
                 // where the start and the end of the bead meet at different heights in the preview.
                 if (job.closed && xy.size() > 3) {
@@ -4499,9 +4793,14 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     if (best != 0) {
                         std::vector<Vec2d>  xy2;
                         std::vector<double> z2;
-                        for (size_t i = 0; i <= m; ++ i) { xy2.push_back(xy[(best + i) % m]); z2.push_back(z[(best + i) % m]); }
+                        std::vector<float>  t2;
+                        for (size_t i = 0; i <= m; ++ i) {
+                            xy2.push_back(xy[(best + i) % m]); z2.push_back(z[(best + i) % m]);
+                            if (! tt.empty()) t2.push_back(tt[(best + i) % m]);
+                        }
                         xy.swap(xy2);
                         z.swap(z2);
+                        if (! tt.empty()) tt.swap(t2);
                     }
                 }
             }
@@ -4620,10 +4919,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         s_all.assign(xy_all.size(), 0.);
                         for (size_t i = 1; i < xy_all.size(); ++ i) s_all[i] = s_all[i - 1] + (xy_all[i] - xy_all[i - 1]).norm();
                     }
+                    const std::vector<float> &t_all = job_t[j];
                     auto seg_ratio = [&](size_t i) {
-                        if (s_all.empty()) return 1.;
+                        double r = t_all.empty() ? 1. : 0.5 * (double(t_all[g0 + i]) + double(t_all[g0 + i + 1]));
+                        if (s_all.empty()) return r;
                         const double m = 0.5 * (s_all[g0 + i] + s_all[g0 + i + 1]);
-                        return (m < job.melt0 || m > s_all.back() - job.melt1) ? melt_flow : 1.;
+                        return (m < job.melt0 || m > s_all.back() - job.melt1) ? melt_flow : r;
                     };
                     // Vertices + per-segment flow; a vertex is dropped only if every sample its chord replaces
                     // stays within kCollinearTol and the flow on both sides agrees within kFlowStep.
@@ -4767,8 +5068,206 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // a layer keeps material wherever its BOTTOM is under S - T (less the thinnest a contoured layer may get), not only
     // where its top is within h/2 of it: the planar part then always reaches the band, never stops a step short of it,
     // and Z contouring lowers what sticks up (ContourZ.cpp, NonplanarZaaLimits::band_bottom).
-    const bool   zaa_to_band = P.region != nullptr && P.region->zaa_enabled.value;
-    const double zc_shift    = zaa_to_band ? -0.5 * P.h + std::clamp(P.region->zaa_min_z.value, 0., 0.5 * P.h) : 0.;
+    // UNLAYERED_MOD: smooth base: the same with Z contouring off (only the planar layer under a band is contoured, see
+    // band_contour_min), never thinner than np_smooth_base_min.
+    const double sb_min      = np_smooth_base_min(object);
+    const bool   zaa_on      = P.region != nullptr && P.region->zaa_enabled.value;
+    const bool   zaa_to_band = zaa_on || sb_min >= 0.;
+    const double zc_shift    = zaa_on ? -0.5 * P.h + std::clamp(P.region->zaa_min_z.value, 0., 0.5 * P.h) :
+                               zaa_to_band ? -0.5 * P.h + std::clamp(sb_min, 0., 0.5 * P.h) : 0.;
+    // UNLAYERED_MOD: gradual base (see NpFan): the warp per node, and per layer where a warped layer is kept under a band
+    // (a layer whose bottom prints a hair under the band's bottom U or lower; the rule above is that for the unwarped layer)
+    // smooth base without Z contouring: a planar layer is kept by its bottom only where the curved beads are over it (it is
+    // contoured down onto them there); past their edge it is cut as without it (kept by its bottom, nothing lowered it there:
+    // it stood up to 0.21 mm into the band's lowest beads beside it, which brushed it)
+    const bool sb_only = sb_min >= 0. && ! zaa_on && std::getenv("NPTOP_SB_COVER") != nullptr; // (tried: no better)
+    std::shared_ptr<NpFan>  fan;
+    std::vector<ExPolygons> fan_keep(layers.size());
+    if (np_gradual_base(object) && sb_min >= 0. && ! zaa_on) {
+        static const double fan_layers = [] { const char *e = std::getenv("NPTOP_FAN_D"); return e ? std::atof(e) : 10.; }();
+        static const double fan_rho    = [] { const char *e = std::getenv("NPTOP_FAN_RHO"); return e ? std::atof(e) : 0.4; }();
+        static const double fan_lmax   = [] { const char *e = std::getenv("NPTOP_FAN_L"); return e ? std::atof(e) : 2.; }();
+        static const double fan_kd     = [] { const char *e = std::getenv("NPTOP_FAN_KD"); return e ? std::atof(e) : 1.0; }();
+        static const double fan_floor_max = [] { const char *e = std::getenv("NPTOP_FAN_FLOOR"); return e ? std::atof(e) : 15.; }();
+        static const double fan_kl     = [] { const char *e = std::getenv("NPTOP_FAN_KL"); return e ? std::atof(e) : 0.1; }();
+        static const bool   fan_ext    = std::getenv("NPTOP_FAN_EXT") != nullptr; // (the curved layers print by their height: rarely room)
+        fan = std::make_shared<NpFan>();
+        NpFan &F = *fan;
+        F.x0 = G.x0; F.y0 = G.y0; F.g = G.g; F.nx = G.nx; F.ny = G.ny; F.head = G.head; F.cnt = G.cnt;
+        F.h = P.h; F.tmin = sb_min;
+        F.nodes.assign(G.cells.size(), NpFan::Node{});
+        const double Dmax = fan_layers * P.h;
+        const auto is_top = [&G](const Cell &c) { return c.ok && c.patch >= 0; };
+        for (size_t v = 0; v < G.cells.size(); ++ v) {
+            const Cell &c = G.cells[v];
+            NpFan::Node &n = F.nodes[v];
+            n.bot = c.bot; n.top = c.s; n.mat = c.hit;
+            if (! is_top(c)) continue;
+            n.U = float(c.s - (P.n - c.kclip) * P.h);
+            // the floor: the highest level the planar layers under this top go on beside it into material no top's band covers
+            // (a deck beside a rim standing on it): the warp is the identity there
+            double floor_z = c.bot + 2. * P.h;
+            const int ci = G.ci(c), cj = G.cj(c);
+            for (int dj = -2; dj <= 2; ++ dj)
+                for (int di = -2; di <= 2; ++ di) {
+                    if ((di == 0 && dj == 0) || di * di + dj * dj > 5 || ! G.inside(ci + di, cj + dj)) continue;
+                    for (int u = G.first(ci + di, cj + dj); u < G.last(ci + di, cj + dj); ++ u) {
+                        const Cell &q = G.cells[size_t(u)];
+                        if (! q.hit || is_top(q)) continue;
+                        const double ov = std::min(double(q.s), double(n.U));
+                        if (ov > std::max(double(q.bot), double(c.bot)) + 1e-6) floor_z = std::max(floor_z, ov);
+                    }
+                }
+            // to a floor: every layer of a rim over the deck it stands on; no floor: a depth limit
+            const bool has_floor = floor_z > c.bot + 2. * P.h + 1e-6;
+            n.D = float(std::clamp(double(n.U) - floor_z, 0., has_floor ? fan_floor_max : Dmax));
+            n.fan = true;
+        }
+        // D may only grow slowly from node to node (a rim's outer side, out of reach of the deck beside its inner side, took the
+        // full depth: the layers leaned sideways across the rim)
+        const auto neighbours = [&](size_t v, const std::function<void(size_t, double)> &fn) {
+            const Cell &c = G.cells[v];
+            const int ci = G.ci(c), cj = G.cj(c);
+            for (int dj = -1; dj <= 1; ++ dj)
+                for (int di = -1; di <= 1; ++ di) {
+                    if ((di == 0 && dj == 0) || ! G.inside(ci + di, cj + dj)) continue;
+                    for (int u = G.first(ci + di, cj + dj); u < G.last(ci + di, cj + dj); ++ u)
+                        if (F.nodes[size_t(u)].fan && std::abs(F.nodes[size_t(u)].U - F.nodes[v].U) < 1.5f)
+                            fn(size_t(u), G.g * std::hypot(double(di), double(dj)));
+                }
+        };
+        for (int pass = 0; pass < 60; ++ pass) {
+            bool changed = false;
+            const bool fwd = pass % 2 == 0;
+            for (size_t k = 0; k < G.cells.size(); ++ k) {
+                const size_t v = fwd ? k : G.cells.size() - 1 - k;
+                if (! F.nodes[v].fan) continue;
+                neighbours(v, [&](size_t u, double dist) {
+                    const float lim = F.nodes[u].D + float(fan_kd * dist);
+                    if (lim < F.nodes[v].D - 1e-4f) { F.nodes[v].D = lim; changed = true; }
+                });
+            }
+            if (! changed) break;
+        }
+        // rho: as low as the room above U allows (the warped top layer is a nominal layer up to (1 - rho) D / (2 rho) over U,
+        // printed before the band: within the slice the model has there, T over U, and before the band's host)
+        // (lam: the lowering of the top layer, (1 - rho) D / (2 rho); without more area than the model's slices it stays within
+        // the slice T over U)
+        std::vector<float> lam(G.cells.size(), 0.f);
+        for (size_t v = 0; v < G.cells.size(); ++ v) {
+            NpFan::Node &n = F.nodes[v];
+            if (! n.fan) continue;
+            const Cell &c = G.cells[v];
+            double L = fan_ext ? fan_lmax : std::min(fan_lmax, (P.n - c.kclip) * P.h - 0.5 * P.h - 0.02);
+            int host = patches[size_t(c.patch)].host;
+            if (c.jump >= 0) host = std::min(host, c.jump);
+            if (host >= 0 && host < int(layers.size())) L = std::min(L, layers[size_t(host)]->print_z - n.U - P.h);
+            if (n.D < 2. * P.h || L <= 0.) continue;
+            lam[v] = float(std::min(L, (1. - fan_rho) * double(n.D) / (2. * fan_rho)));
+        }
+        // The curved material printed so far by each layer, per column within the nozzle's reach: a warped layer is not kept
+        // where it would print under it (Z contouring would hold it at its own height, up in a band printed later beside it)
+        std::vector<std::vector<std::pair<int, float>>> shell_reach(size_t(G.ncols()));
+        {
+            const PrintConfig &pc = object.print()->config();
+            const double nozzle = pc.nozzle_diameter.values.empty() ? 0.4 : pc.nozzle_diameter.values.front();
+            const auto add_coll = [&](const ExtrusionEntity *e, int host, double pz) {
+                std::vector<const ExtrusionPath *> paths;
+                std::function<void(const ExtrusionEntity *)> visit = [&](const ExtrusionEntity *x) {
+                    if (const auto *cc = dynamic_cast<const ExtrusionEntityCollection *>(x)) { for (const ExtrusionEntity *y : cc->entities) visit(y); return; }
+                    collect_paths(x, paths);
+                };
+                visit(e);
+                for (const ExtrusionPath *p : paths) {
+                    const double r = 0.5 * p->width + nozzle;
+                    const int    R = int(std::ceil(r / G.g));
+                    for (const Point3 &pt : p->polyline.points) {
+                        const double x = unscale<double>(pt.x()), y = unscale<double>(pt.y()), z = pz + unscale<double>(pt.z());
+                        const int ci = int(std::lround((x - G.x0) / G.g)), cj = int(std::lround((y - G.y0) / G.g));
+                        for (int dj = -R; dj <= R; ++ dj)
+                            for (int di = -R; di <= R; ++ di) {
+                                if (! G.inside(ci + di, cj + dj) || std::hypot(G.cx(ci + di) - x, G.cy(cj + dj) - y) > r + 0.5 * G.g) continue;
+                                auto &e2 = shell_reach[size_t(cj + dj) * G.nx + ci + di];
+                                auto  it = std::find_if(e2.begin(), e2.end(), [host](const std::pair<int, float> &q) { return q.first == host; });
+                                if (it == e2.end()) e2.emplace_back(host, float(z));
+                                else it->second = std::max(it->second, float(z));
+                            }
+                    }
+                }
+            };
+            for (const auto &[lr, coll] : shells)   if (coll) add_coll(coll.get(), int(lr->layer()->id()), lr->layer()->print_z);
+            for (const auto &[lr, coll] : with_top) if (coll) add_coll(coll.get(), int(lr->layer()->id()), lr->layer()->print_z);
+            for (const auto &[lr, coll] : early)    if (coll) add_coll(coll.get(), int(lr->layer()->id()), lr->layer()->print_z);
+            // (a piece's heights are from its top's host until it goes to its own layer)
+            for (const Piece &pc2 : pieces)         if (pc2.path) add_coll(pc2.path.get(), pc2.l, pc2.host_z);
+        }
+        // No warp where curved material printed while the warped layers are still being printed lies within reach above the
+        // warp's bottom (a neighbouring top printed earlier): Z contouring holds a planar point at its height there, and the
+        // warped layers beside it went under it (0.37 mm into it, the nozzle pressing into a flat point)
+        for (size_t v = 0; v < G.cells.size(); ++ v) {
+            NpFan::Node &n = F.nodes[v];
+            if (! n.fan || lam[v] <= 0.f) continue;
+            n.rho = float(double(n.D) / (double(n.D) + 2. * double(lam[v])));
+            const double ztop = NpFan::nominal_top(n);
+            const int    ltop = int(std::lower_bound(slice_zs.begin(), slice_zs.end(), ztop) - slice_zs.begin());
+            for (const auto &[hl, hz] : shell_reach[size_t(G.cells[v].col)])
+                if (hl <= ltop && double(hz) > n.U - n.D) { n.rho = 1.f; lam[v] = 0.f; break; }
+        }
+        // and the lowering only changes slowly from node to node (its change is a lean of the layers on top of the one toward U)
+        for (int pass = 0; pass < 200; ++ pass) {
+            bool changed = false;
+            const bool fwd = pass % 2 == 0;
+            for (size_t k = 0; k < G.cells.size(); ++ k) {
+                const size_t v = fwd ? k : G.cells.size() - 1 - k;
+                if (! F.nodes[v].fan) continue;
+                neighbours(v, [&](size_t u, double dist) {
+                    const float lim = lam[u] + float(fan_kl * dist);
+                    if (lim < lam[v] - 1e-4f) { lam[v] = std::max(0.f, lim); changed = true; }
+                });
+            }
+            if (! changed) break;
+        }
+        for (size_t v = 0; v < G.cells.size(); ++ v) {
+            NpFan::Node &n = F.nodes[v];
+            if (n.fan) n.rho = lam[v] > 1e-4f && n.D > 0.f ? float(double(n.D) / (double(n.D) + 2. * double(lam[v]))) : 1.f;
+        }
+        size_t nfan = 0;
+        for (NpFan::Node &n : F.nodes) {
+            if (! n.fan) continue;
+            n.lo = n.U - n.D - float(P.h);
+            n.hi = float(NpFan::nominal_top(n) + 1.5 * P.h); // (the top of the layer whose bottom is at the nominal top)
+            if (n.rho < 1.f) ++ nfan;
+        }
+        if (std::getenv("NPTOP_DEBUG") != nullptr)
+            std::fprintf(stderr, "np fan: %zu nodes warped\n", nfan);
+        if (nfan == 0)
+            fan.reset();
+        else
+            tbb::parallel_for(tbb::blocked_range<int>(1, int(layers.size())), [&](const tbb::blocked_range<int> &rr) {
+                for (int l = rr.begin(); l < rr.end(); ++ l) {
+                    const double zb = layers[size_t(l) - 1]->print_z; // the layer's nominal bottom
+                    const double zt = layers[size_t(l)]->print_z;
+                    const auto in = [&](const Cell &c) {
+                        const NpFan::Node &n = F.nodes[size_t(&c - G.cells.data())];
+                        if (! (n.fan && n.rho < 1.f && zb >= n.U - n.D - 1e-6 && zb <= NpFan::nominal_top(n))) return false;
+                        // (not under curved material printed before it within reach)
+                        const double top = std::min(NpFan::warp(n, zt), double(n.U));
+                        for (const auto &[hl, hz] : shell_reach[size_t(c.col)])
+                            if (hl < l && double(hz) > top + 0.02) return false;
+                        return true;
+                    };
+                    bool any = false;
+                    for (const Cell &c : G.cells) if (in(c)) { any = true; break; }
+                    if (! any) continue;
+                    const std::function<float(const Cell &)> val = [&](const Cell &c) {
+                        const NpFan::Node &n = F.nodes[size_t(&c - G.cells.data())];
+                        return float(NpFan::warp(n, zb) + F.tmin - n.U);
+                    };
+                    fan_keep[size_t(l)] = cells_to_expolygons_smooth(G, in, 0, 0, -1, -1, &val, 0.f);
+                }
+            });
+        out.fan = fan;
+    }
     // np_underfill: per top carried on under a feature, the carried-on area and the feature's transition. The feature's
     // material from the carried-on surface up to layer lb (print_z zb, the first layer at least half a layer over it
     // everywhere) is printed as m transition layers between the curved surface and zb, right after the top's shell;
@@ -4854,6 +5353,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             for (int kq : kv) {
                 const double zc = layers[l]->slice_z + (P.n - kq) * P.h + zc_shift;
                 if (zc > p.smin - 1e-6) zs_sorted.push_back(float(zc));
+                // (smooth base: the plain cut's plane too, for outside the curved beads, see below)
+                if (sb_only && zc - zc_shift > p.smin - 1e-6) zs_sorted.push_back(float(zc - zc_shift));
             }
     }
     sort_remove_duplicates(zs_sorted);
@@ -4967,11 +5468,23 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         const ExPolygons pcells = cells_to_expolygons_smooth(G, [pid](const Cell &c) { return c.ok && c.patch == pid; });
         int excl_layer = -1;
         ExPolygons excl;
+        ExPolygons cover_in; // (smooth base: where the curved beads are over the layer, a little in from their edge)
         for (size_t w = 0; w < want.size(); ++ w) {
             const auto [l, q] = want[w];
             const size_t si = size_t(std::lower_bound(zs_sorted.begin(), zs_sorted.end(), zs[w]) - zs_sorted.begin());
-            ExPolygons c = diff_ex(zone[q], si < sec.size() && zs_sorted[si] == zs[w] ?
-                (patch_virt[size_t(pid)] && l <= patch_lb[size_t(pid)] ? diff_ex(sec[si], virt_under(pid, zs[w])) : sec[si]) : ExPolygons());
+            const auto section = [&](float z) -> ExPolygons {
+                const size_t k = size_t(std::lower_bound(zs_sorted.begin(), zs_sorted.end(), z) - zs_sorted.begin());
+                if (k >= sec.size() || zs_sorted[k] != z) return {};
+                return patch_virt[size_t(pid)] && l <= patch_lb[size_t(pid)] ? diff_ex(sec[k], virt_under(pid, z)) : sec[k];
+            };
+            ExPolygons keep = si < sec.size() && zs_sorted[si] == zs[w] ? section(zs[w]) : ExPolygons();
+            if (sb_only) {
+                if (cover_in.empty()) cover_in = offset_ex(patch_cover[pid], -float(scale_(0.2)));
+                keep = union_ex(intersection_ex(keep, cover_in), section(float(zs[w] - zc_shift)));
+            }
+            ExPolygons c = diff_ex(zone[q], keep);
+            if (! fan_keep[size_t(l)].empty() && ! c.empty())
+                c = diff_ex(c, sb_only ? intersection_ex(fan_keep[size_t(l)], cover_in) : fan_keep[size_t(l)]);
             if (double(max_bot) > layers[l]->slice_z - 1e-6 && ! c.empty()) {
                 if (excl_layer != l) {
                     excl_layer = l;
@@ -5396,6 +5909,14 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // the slices as the model has them, before the cuts (a held island's fill tells skin from sparse by them)
     std::vector<ExPolygons> orig_lslices(layers.size());
     for (size_t l = 0; l < layers.size(); ++ l) orig_lslices[l] = layers[l]->lslices;
+    // (and per region, for the gradual base's warped layers that print lower than their own slice reaches)
+    std::vector<std::vector<ExPolygons>> orig_regions(fan ? layers.size() : 0);
+    for (size_t l = 0; l < orig_regions.size(); ++ l)
+        for (const LayerRegion *lr : layers[l]->regions()) {
+            ExPolygons e;
+            for (const Surface &srf : lr->slices.surfaces) e.push_back(srf.expolygon);
+            orig_regions[l].push_back(std::move(e));
+        }
     if (std::getenv("NPTOP_PROBE") != nullptr && ! layers.empty()) {
         const BoundingBox b0 = get_extents(layers.front()->lslices);
         std::fprintf(stderr, "np probe: layer 0 bbox %.2f,%.2f .. %.2f,%.2f\n", unscale<double>(b0.min.x()), unscale<double>(b0.min.y()), unscale<double>(b0.max.x()), unscale<double>(b0.max.y()));
@@ -5546,6 +6067,61 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
         });
         stats.clipped_layers = nclipped;
+    }
+    // UNLAYERED_MOD: gradual base -- a warped layer prints lower than its own height, by up to the lowering at its top: where it
+    // reaches past the model's slice at its own height, it takes the model's slice at the height it prints at (a lower
+    // layer's, the layer whose height range holds the warped middle of this one), so it runs on to where it ends under U.
+    if (fan && std::getenv("NPTOP_FAN_EXT") != nullptr) {
+        const NpFan &F = *fan;
+        std::atomic<size_t> next(0);
+        tbb::parallel_for(tbb::blocked_range<int>(1, int(layers.size())), [&](const tbb::blocked_range<int> &range) {
+            for (int l = range.begin(); l < range.end(); ++ l) {
+                if (fan_keep[size_t(l)].empty()) continue;
+                ExPolygons need = opening_ex(diff_ex(fan_keep[size_t(l)], orig_lslices[size_t(l)]), float(scale_(0.1)));
+                if (need.empty()) continue;
+                const double sz = layers[size_t(l)]->slice_z;
+                // per node: the layer the warped middle of this one falls in
+                std::map<int, std::vector<char>> by_m;
+                for (size_t v = 0; v < G.cells.size(); ++ v) {
+                    const NpFan::Node &n = F.nodes[v];
+                    if (! n.fan || n.rho >= 1.f || sz < n.lo || sz > n.hi) continue;
+                    const double wz = NpFan::warp(n, sz);
+                    int m = int(std::lower_bound(slice_zs.begin(), slice_zs.end(), wz) - slice_zs.begin());
+                    // (the layer whose [bottom, top] holds wz)
+                    while (m > 0 && layers[size_t(m) - 1]->print_z >= wz) -- m;
+                    m = std::clamp(m, 0, l);
+                    if (m >= l) continue;
+                    auto &mask = by_m[m];
+                    if (mask.empty()) mask.assign(G.cells.size(), 0);
+                    mask[v] = 1;
+                }
+                if (by_m.empty()) continue;
+                std::vector<ExPolygons> add(layers[size_t(l)]->regions().size());
+                for (const auto &[m, mask] : by_m) {
+                    const ExPolygons zone = intersection_ex(cells_to_expolygons_smooth(G, [&](const Cell &c) { return mask[size_t(&c - G.cells.data())] != 0; }), need);
+                    if (zone.empty()) continue;
+                    for (size_t r = 0; r < add.size() && r < orig_regions[size_t(m)].size(); ++ r)
+                        append(add[r], intersection_ex(orig_regions[size_t(m)][r], zone));
+                }
+                bool any = false;
+                for (size_t r = 0; r < add.size(); ++ r) {
+                    if (add[r].empty()) continue;
+                    LayerRegion *lr = layers[size_t(l)]->regions()[r];
+                    ExPolygons cur;
+                    bool plain = true;
+                    for (const Surface &srf : lr->slices.surfaces) { cur.push_back(srf.expolygon); plain &= srf.surface_type == stInternal; }
+                    if (! plain) continue; // (typed already: not this early in the pipeline)
+                    ExPolygons merged = union_ex(cur, add[r]);
+                    Surfaces out_s;
+                    for (ExPolygon &ex : merged) out_s.emplace_back(stInternal, std::move(ex));
+                    lr->slices.surfaces = std::move(out_s);
+                    any = true;
+                }
+                if (any) { layers[size_t(l)]->make_slices(); ++ next; }
+            }
+        });
+        if (std::getenv("NPTOP_DEBUG") != nullptr)
+            std::fprintf(stderr, "np fan: %zu layers carried on past their slice\n", size_t(next));
     }
 
     // Held islands: after the shell of their top, one more child collection per layer (the G-code writes every child as its own

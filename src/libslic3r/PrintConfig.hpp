@@ -1558,6 +1558,9 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                nonplanar_top_surface_tip_lift))
     ((ConfigOptionFloat,               nonplanar_flex_angle))
     ((ConfigOptionBool,                nonplanar_smooth_boundaries))
+    // UNLAYERED_MOD: nonplanar layers -- the planar layers under a curved top bend up toward it (NonplanarTop.cpp, NpFan).
+    // (Here, not with the other nonplanar options: PrintRegionConfig is at MSVC's macro nesting limit.)
+    ((ConfigOptionBool,  nonplanar_gradual_base))
 )
 
 // This object is mapped to Perl as Slic3r::Config::PrintRegion.
